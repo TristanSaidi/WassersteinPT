@@ -109,45 +109,37 @@ def predict_gradient(points, centers, coefficients):
 
 
 def empirical_coupling(source, target):
-    """Exact quadratic coupling for n source atoms and n/2 target atoms."""
+    """Return the optimal source index for each target in a square assignment."""
+    if source.shape != target.shape:
+        raise ValueError("Expected source and target samples of the same shape")
     # The variance rescaling adds only row/column potentials to the costs.
     # It improves conditioning of assignment without changing the minimizer.
     scale = np.sqrt(source.std(axis=0) / target.std(axis=0))
-    cost = cdist(source / scale, np.repeat(target, 2, axis=0) * scale, "sqeuclidean")
+    cost = cdist(source / scale, target * scale, "sqeuclidean")
     rows, slots = linear_sum_assignment(cost)
     paired_rows = np.empty(len(source), dtype=int)
     paired_rows[slots] = rows
-    return paired_rows.reshape(-1, 2)
+    return paired_rows
 
 
 def empirical_wpt(source, target, steps, rng):
     pairs = empirical_coupling(source, target)
-    target_block_size = len(target) // steps
-    blocks = rng.permutation(len(target))[: steps * target_block_size].reshape(steps, -1)
-    step_size = 2 * target_block_size
+    step_size = len(target) // steps
+    blocks = rng.permutation(len(target))[: steps * step_size].reshape(steps, -1)
     regularization = RIDGE_FACTOR * step_size ** (-RIDGE_POWER)
     for index, group in enumerate(blocks):
         previous_time = index / steps
         time = (index + 1) / steps
-        starts = source[pairs[group].ravel()]
-        ends = np.repeat(target[group], 2, axis=0)
+        starts = source[pairs[group]]
+        ends = target[group]
         previous = (1 - previous_time) * starts + previous_time * ends
         values = (
             cross_gradient(previous)
             if index == 0
             else predict_gradient(previous, centers, coefficients)
         )
-        if index == steps - 1:
-            centers = target[group]
-            # Aggregate the incoming vectors by conditional mass. Each of the
-            # two arrivals has mass 1/n and the destination has mass 2/n.
-            responses = values.reshape(-1, 2, DIMENSION).mean(axis=1)
-            counts = np.full(len(centers), 2.0)
-        else:
-            centers = (1 - time) * starts + time * ends
-            responses = values
-            counts = np.ones(len(centers))
-        coefficients = fit_gradient(centers, responses, regularization, counts)
+        centers = (1 - time) * starts + time * ends
+        coefficients = fit_gradient(centers, values, regularization, np.ones(step_size))
     return centers, coefficients, step_size, regularization
 
 
@@ -170,7 +162,7 @@ def run_trial(job):
     rng = np.random.default_rng(np.random.SeedSequence([SEED, n, replicate]))
     disk = eval_disk(test_power)
     source = unit_disk(rng.random((n, 2))) * START_AXES
-    target = unit_disk(rng.random((n // 2, 2))) * END_AXES
+    target = unit_disk(rng.random((n, 2))) * END_AXES
     projection_ridge = RIDGE_FACTOR * n ** (-RIDGE_POWER)
     with threadpool_limits(limits=1):
         coefficients = fit_gradient(source, tangent_input(source), projection_ridge, np.ones(n))
@@ -185,7 +177,7 @@ def run_trial(job):
             predict_gradient(wpt_test, centers, coefficients), wpt_truth(wpt_test)
         )
     return {
-        "n": n, "replicate": replicate, "target_n": n // 2,
+        "n": n, "replicate": replicate, "target_n": n,
         "steps": steps, "projection_rows_per_step": step_size,
         "rkhs_lambda": projection_ridge, "wpt_lambda": wpt_ridge,
         "rkhs_l2_error": projection_error, "wpt_l2_error": wpt_error,
@@ -231,8 +223,8 @@ def make_plots(rows, output, show_wpt_reference):
         ax.set_title(title, fontsize=12, pad=7)
         y_label = (r"$\Vert\widehat{\Pi}_{\mu_0}v-\Pi_{\mu_0}v\Vert_{L^2(\mu_0)}$"
                    if key == "rkhs" else r"$\Vert\widehat v_N-v_1\Vert_{L^2(\mu_1)}$")
-        ax.set(xscale="log", yscale="log", xlabel=r"Number of source samples $n$",
-               ylabel=y_label)
+        label = r"Observations per distribution $n$" if key == "wpt" else r"Number of source samples $n$"
+        ax.set(xscale="log", yscale="log", xlabel=label, ylabel=y_label)
         draw_medians(ax, sizes, median, lower, upper)
         intercept = np.mean(np.log(median) - slope * np.log(sizes))
         ax.plot(sizes, np.exp(intercept) * sizes**slope, ":", color=DARK_GREEN, lw=1.45,
@@ -301,8 +293,8 @@ def main():
         with trial_path.open(newline="") as file:
             rows = [{key: float(value) for key, value in row.items()} for row in csv.DictReader(file)]
     else:
-        if len(args.sizes) < 2 or any(n < 8 or n % 2 for n in args.sizes):
-            parser.error("provide at least two even source sample sizes of at least eight")
+        if len(args.sizes) < 2 or any(n < 8 for n in args.sizes):
+            parser.error("provide at least two source sample sizes of at least eight")
         jobs = [(n, rep, args.test_power) for n in sorted(set(args.sizes)) for rep in range(args.reps)]
         rows = []
         with ProcessPoolExecutor(max_workers=args.workers) as pool, trial_path.open("w", newline="") as file:
@@ -315,6 +307,8 @@ def main():
                 rows.append(row)
                 if (row["replicate"] + 1) == args.reps:
                     print(f"Completed n={row['n']}, N={row['steps']}", flush=True)
+    if any(row["target_n"] != row["n"] for row in rows):
+        parser.error("The WPT sweep requires equal sample sizes.")
     make_plots(rows, args.output, not args.discretization_reference)
 
 

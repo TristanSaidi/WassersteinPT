@@ -29,9 +29,9 @@ def score_rule(d, power=TEST_POWER, scramble=918):
 def fit_trial(d, n, replicate):
     rng = np.random.default_rng(np.random.SeedSequence([SEED, d, n, replicate]))
     x = unit_samples(rng, n, d)
-    y = map_points(unit_samples(rng, n // 2, d))
+    y = map_points(unit_samples(rng, n, d))
     steps = max(2, round(1.5 * n ** (S / (5*S + 2*d))))
-    paths = 2 * (len(y) // steps)
+    paths = n // steps
     ridge = 0.1 * paths ** (-2*S / (2*S + d))
     field = empirical_wpt(x, y, steps, rng, ridge_factor=0.1, s=S, projector=fit_gradient)
     return field, steps, paths, ridge
@@ -44,7 +44,7 @@ def trial(job):
         query, truth = score_rule(d)
         error = l2_error(field(query), truth)
     return dict(d=d, n=n, replicate=replicate, method="empirical", l2_error=error,
-                steps=steps, target_n=n//2, tau=TAU, matern_p=TAU-d//2, length=0.5,
+                steps=steps, target_n=n, tau=TAU, matern_p=TAU-d//2, length=0.5,
                 paths_per_step=paths, ridge=ridge, population_l2_error=population_error(d, steps),
                 seed=SEED, evaluation_points=len(query))
 
@@ -56,8 +56,8 @@ def main():
     parser.add_argument("--reps", type=int, default=24)
     parser.add_argument("--sizes", type=int, nargs="+", default=SIZES)
     args = parser.parse_args()
-    if min(args.reps,args.workers) < 1 or any(n < 16 or n % 2 for n in args.sizes):
-        parser.error("use positive replicate and worker counts and even sample sizes of at least 16")
+    if min(args.reps,args.workers) < 1 or any(n < 16 for n in args.sizes):
+        parser.error("use positive replicate and worker counts and sample sizes of at least 16")
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "torus_trials.csv"
     draft = path.with_suffix(".partial.csv")
@@ -67,7 +67,7 @@ def main():
         writer = None
         for count, row in enumerate(pool.map(trial, jobs), 1):
             if writer is None:
-                writer = csv.DictWriter(file, fieldnames=row.keys())
+                writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
                 writer.writeheader()
             writer.writerow(row)
             file.flush()

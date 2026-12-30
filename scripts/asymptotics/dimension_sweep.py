@@ -31,26 +31,18 @@ SIZES = (64, 128, 256, 512, 1024, 2048, 4096)
 
 def fit_transport(source, target, steps, rng, p, ridge_exponent):
     """Propagate along the exact discrete coupling and project at every step."""
-    d = source.shape[1]
     matched = empirical_coupling(source, target)
-    groups_per_step = len(target) // steps
-    blocks = rng.permutation(len(target))[: steps * groups_per_step].reshape(steps, -1)
-    m = 2 * groups_per_step
+    m = len(target) // steps
+    blocks = rng.permutation(len(target))[: steps * m].reshape(steps, -1)
     ridge = RIDGE_FACTOR * m ** (-ridge_exponent)
     model = None
     for step, block in enumerate(blocks):
-        starts = source[matched[block].ravel()]
-        ends = target[block].repeat(2, axis=0)
+        starts = source[matched[block]]
+        ends = target[block]
         displacements = ends - starts
         previous = starts + (step / steps) * displacements
         values = wpt_initial(previous) if step == 0 else predict(model, previous)
-        if step + 1 == steps:
-            # Each physical target receives two incoming equal masses. Their
-            # conditional mean has the same weight at every distinct target.
-            centers = target[block]
-            values = values.reshape(-1, 2, d).mean(axis=1)
-        else:
-            centers = starts + ((step + 1) / steps) * displacements
+        centers = ends if step + 1 == steps else starts + ((step + 1) / steps) * displacements
         model = fit(centers, values, ridge, p, length=LENGTH)
     return model, m, ridge
 
@@ -62,7 +54,7 @@ def run_trial(job):
         rng = np.random.default_rng(seed)
         start, end = axes(d)
         source = unit_ball_samples(rng, n, d) * start
-        target = unit_ball_samples(rng, n // 2, d) * end
+        target = unit_ball_samples(rng, n, d) * end
         test = evaluation_ball(test_power, d)
         p = TAU - d // 2
         ridge_exponent = 2 * S / (2 * S + d)
@@ -73,7 +65,7 @@ def run_trial(job):
         wpt_model, m, wpt_ridge = fit_transport(source, target, steps, rng, p, ridge_exponent)
         wpt_error = l2_error(predict(wpt_model, test * end), wpt_truth(test * end))
     return {
-        "d": d, "n": n, "replicate": replicate, "target_n": n // 2, "tau": TAU,
+        "d": d, "n": n, "replicate": replicate, "target_n": n, "tau": TAU,
         "s": S, "matern_p": p, "length": LENGTH, "steps": steps,
         "projection_rows_per_step": m, "rkhs_lambda": regularization,
         "wpt_lambda": wpt_ridge, "test_power": test_power, "seed": SEED,
@@ -91,8 +83,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--output", type=Path, default=Path(__file__).parent)
     args = parser.parse_args()
-    if not set(args.dims) <= set(DIMENSIONS) or any(n < 16 or n % 2 for n in args.sizes):
-        parser.error("use study dimensions and even sample sizes of at least 16")
+    if not set(args.dims) <= set(DIMENSIONS) or any(n < 16 for n in args.sizes):
+        parser.error("use study dimensions and sample sizes of at least 16")
     if min(args.reps, args.workers, args.test_power) <= 0:
         parser.error("replicates, workers and test-power must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -102,8 +94,8 @@ def main():
     if existed:
         with path.open(newline="") as file:
             for row in csv.DictReader(file):
-                if (int(row["test_power"]) != args.test_power or int(row["tau"]) != TAU
-                        or int(row["seed"]) != SEED or float(row["length"]) != LENGTH):
+                if (int(row["target_n"]) != int(row["n"]) or int(row["test_power"]) != args.test_power
+                        or int(row["tau"]) != TAU or int(row["seed"]) != SEED or float(row["length"]) != LENGTH):
                     parser.error("existing data use other settings; choose a new output folder")
                 completed.add(tuple(int(row[k]) for k in ("d", "n", "replicate")))
     jobs = [(d, n, r, args.test_power) for n in sorted(set(args.sizes))
@@ -115,7 +107,7 @@ def main():
         for index, future in enumerate(as_completed(futures), start=1):
             row = future.result()
             if writer is None:
-                writer = csv.DictWriter(file, fieldnames=row.keys())
+                writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
                 if not existed:
                     writer.writeheader()
             writer.writerow(row)

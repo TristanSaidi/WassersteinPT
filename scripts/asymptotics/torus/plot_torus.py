@@ -42,6 +42,8 @@ def read_trials(path):
     groups = {}
     for row in records:
         d, n, rep = (int(row[key]) for key in ("d", "n", "replicate"))
+        if int(row["target_n"]) != n:
+            raise ValueError("WPT results must use equal sample sizes")
         if d < 1 or n < 1 or row["method"] != "empirical":
             raise ValueError("Expected empirical-coupling trials at positive dimensions and sizes.")
         error, oracle = (float(row[k]) for k in ("l2_error", "population_l2_error"))
@@ -123,7 +125,7 @@ def render(data, output):
         for col, d in enumerate(dims):
             ax = fig.add_subplot(grid[0, col], sharey=axes[0] if axes else None)
             axes.append(ax)
-            ax.set(xscale="log", yscale="log", xlabel=r"Number of source samples $n$")
+            ax.set(xscale="log", yscale="log", xlabel=r"Observations per distribution $n$")
             if col == 0:
                 ax.set_ylabel(r"$L^2(\nu)$ error under the uniform source law")
             else:

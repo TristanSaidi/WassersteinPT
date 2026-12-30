@@ -46,7 +46,9 @@ def collect(fits=HERE/'fits.csv'):
         raise ValueError(f'Missing {len(required-set(data))} trials, {len(set(data)-required)} extra')
     for (kind,domain,d,n,_),row in data.items():
         steps = 1 if kind=='rkhs' else round(1.5*n**(18/(90+2*d)))
-        paths = 2*(n//2//steps)
+        if kind == 'wpt' and int(row.get('target_n') or 0) != n:
+            raise ValueError(f'Expected {n} targets for {key(row)}')
+        paths = n // steps
         assert (int(row['steps']),int(row['paths']))==(steps,paths)
         assert np.isclose(float(row['ridge']),.1*paths**(-36/(36+d)),rtol=1e-13,atol=0)
         assert 0<float(row['error'])<10
@@ -165,10 +167,10 @@ def build(panels,stats,output=OUTPUT,projection_only=False):
                              r' scrambled Sobol points independent of the training samples.')
             else:
                 metric = 'Euclidean' if domain=='euclidean' else 'torus'
-                pages.append(r"\par\vspace{5pt}The quadratic "+metric+r""" coupling pairs two sources per target.
-                    At each step we average incoming velocities by mass and fit a Mat\'ern RKHS gradient.
+                pages.append(r"\par\vspace{5pt}The quadratic "+metric+r""" coupling matches $n$ source observations to $n$ targets one to one.
+                    At each step we transfer one velocity per path and fit a Mat\'ern RKHS gradient.
                     With $s=18$, we use $N=\max(2,\mathrm{round}(1.5n^{s/(5s+2d)}))$ steps, each with
-                    $m=2\lfloor n/(2N)\rfloor$ paths and ridge $0.1m^{-2s/(2s+d)}$.
+                    $m=\lfloor n/N\rfloor$ paths and ridge $0.1m^{-2s/(2s+d)}$.
                     \par\vspace{4pt}The dashed reference $-s/(5s+2d)$ comes from the torus theorem for a wavelet
                     map with independent projection blocks. Our empirical coupling and projections share data.
                     Gray shows the error of $N$ population steps.""")

@@ -24,25 +24,29 @@ def design(domain, d, n, rep):
     rng = np.random.default_rng(np.random.SeedSequence([seed, d, n, rep]))
     if domain == 'torus':
         source = periodic.unit_samples(rng, n, d)
-        target = periodic.map_points(periodic.unit_samples(rng, n//2, d))
+        target = periodic.map_points(periodic.unit_samples(rng, n, d))
     else:
         start, end = euclidean.axes(d)
         source = euclidean.unit_ball_samples(rng, n, d)*start
-        target = euclidean.unit_ball_samples(rng, n//2, d)*end
+        target = euclidean.unit_ball_samples(rng, n, d)*end
     return source, target, rng
 
 
 def cached_plan(domain, d, n, rep, x, y, backend, cache, threads):
-    path = cache / f'{domain}_{d}_{n}_{rep}.npz'
+    path = cache / f'equal_{domain}_{d}_{n}_{rep}.npz'
     if path.is_file():
         with np.load(path) as data:
-            return data['pairs'],float(data['gap'])
+            permutation, gap = data['permutation'], float(data['gap'])
+        if (permutation.shape != (n,) or not np.issubdtype(permutation.dtype, np.integer)
+                or not np.array_equal(np.sort(permutation), np.arange(n)) or not 0 <= gap < 3e-12):
+            raise ValueError(f'Invalid equal-size assignment in {path}')
+        return permutation, gap
     cache.mkdir(parents=True, exist_ok=True)
-    pairs, gap = transport._coupling(x, y, domain=='torus', backend, threads)
+    permutation, gap = transport._coupling(x, y, domain=='torus', backend, threads)
     tmp = path.with_suffix('.pending.npz')
-    np.savez(tmp, pairs=pairs, gap=gap)
+    np.savez(tmp, permutation=permutation, gap=gap)
     tmp.replace(path)
-    return pairs, gap
+    return permutation, gap
 
 
 def run_one(kind,domain,d,n,rep,lib,auction,cache,threads,verbose=False):
@@ -64,12 +68,12 @@ def run_one(kind,domain,d,n,rep,lib,auction,cache,threads,verbose=False):
             test = euclidean.evaluation_ball(11,d)*euclidean.axes(d)[0]
             truth = euclidean.projection_truth(test)
     else:
-        pairs,gap = cached_plan(domain,d,n,rep,x,y,auction,cache,threads)
+        permutation,gap = cached_plan(domain,d,n,rep,x,y,auction,cache,threads)
         steps = transport._steps(n, d)
-        m = 2 * (len(y) // steps)
+        m = len(y) // steps
         ridge = transport._ridge(m, d)
         model, residual, iterations = transport._transport(
-            x, y, geometry.wpt_initial, torus, steps, rng, pairs, lib, threads, verbose)
+            x, y, geometry.wpt_initial, torus, steps, rng, permutation, lib, threads, verbose)
         test = (periodic.evaluation_points(12,d) if torus
                 else euclidean.evaluation_ball(11,d)*euclidean.axes(d)[1])
         truth = geometry.wpt_truth(test)
@@ -77,21 +81,23 @@ def run_one(kind,domain,d,n,rep,lib,auction,cache,threads,verbose=False):
     error = periodic.l2_error(model(test),truth)
     if not (np.isfinite(error) and error>0):
         raise ArithmeticError((domain,kind,d,n,rep,error))
-    return dict(kind=kind,domain=domain,d=d,n=n,replicate=rep,error=error,
+    return dict(kind=kind,domain=domain,d=d,n=n,replicate=rep,target_n=n if kind=='wpt' else None,error=error,
                 population=population,steps=steps,paths=m,ridge=ridge,
                 max_residual=residual,iterations=iterations,dual_gap=gap)
 
 
-def archived():
+def archived(*, replay=False):
+    """Reuse standalone fits only. Compare WPT to dense SciPy runs on replay."""
     def rows(path):
         with path.open(newline='') as stream:
             yield from csv.DictReader(stream)
     files = [
-        ('euclidean',ROOT/'trials_dimensions.csv',['rkhs','wpt']),
-        ('torus',ROOT/'torus/dimension_sweep/torus_trials.csv',['wpt']),
+        ('euclidean',ROOT/'trials_dimensions.csv',['rkhs', 'wpt'] if replay else ['rkhs']),
         ('torus',ROOT/'torus/dimension_sweep/projection_trials.csv',['rkhs']),
         ('torus',ROOT/'torus/projection_diagnosis/large_sample_trials.csv',['rkhs']),
         ('torus',ROOT/'torus/projection_diagnosis/through_50k_trials.csv',['rkhs'])]
+    if replay:
+        files.append(('torus', ROOT/'torus/dimension_sweep/torus_trials.csv', ['wpt']))
     for domain,path,kinds in files:
         for row in rows(path):
             d,n,r = (int(row[key]) for key in ('d','n','replicate'))
@@ -100,9 +106,12 @@ def archived():
             for kind in kinds:
                 val = row[kind+'_l2_error'] if kind+'_l2_error' in row else row['l2_error']
                 steps = int(row['steps']) if kind=='wpt' else 1
-                m = 2*(n//2//steps)
+                if kind == 'wpt' and int(row['target_n']) != n:
+                    raise ValueError(f'Unequal sample sizes in {path}')
+                m = n // steps
                 pop = row['population_l2_error'] if kind=='wpt' else None
-                yield dict(kind=kind,domain=domain,d=d,n=n,replicate=r,error=val,population=pop,
+                yield dict(kind=kind,domain=domain,d=d,n=n,replicate=r,
+                           target_n=n if kind=='wpt' else None,error=val,population=pop,
                            steps=steps,paths=m,ridge=.1*m**(-36/(36+d)),
                            max_residual=row.get('relative_residual'),iterations=row.get('iterations'),dual_gap=None)
 
@@ -120,24 +129,32 @@ def main():
     parser.add_argument('--dims',nargs='+',type=int,default=DIMS)
     parser.add_argument('--kinds',nargs='+',default=['rkhs','wpt'])
     parser.add_argument('--domains',nargs='+',default=['euclidean','torus'])
-    parser.add_argument('--reps',nargs='+',type=int,default=range(8))
+    parser.add_argument('--reps',nargs='+',type=int,default=range(4))
     parser.add_argument('--threads',type=int,default=4)
     parser.add_argument('--output',type=Path)
     parser.add_argument('--replay',action='store_true')
     parser.add_argument('--verbose',action='store_true')
     args = parser.parse_args()
     if args.output is None:
-        args.output = ROOT / 'output' / ('replay.csv' if args.replay else 'fits.csv')
+        args.output = ROOT / 'output' / ('equal_replay.csv' if args.replay else 'equal_fits.csv')
     if not (set(args.dims)<=set(DIMS) and set(args.sizes)<=set(SIZES)
             and set(args.kinds)<={'rkhs','wpt'} and set(args.domains)<={'euclidean','torus'}
             and set(args.reps)<=set(range(8)) and args.threads>0):
         parser.error('Invalid sweep parameters')
     lib = solve.backend(args.kernel.resolve())
-    saved = {key(r):r for r in archived()}
+    saved = {key(r):r for r in archived(replay=args.replay)}
     done = set() if args.replay else set(saved)
-    if args.output.exists():
+    if args.output.exists() and args.output.stat().st_size:
         with args.output.open(newline='') as f:
-            for row in csv.DictReader(f):
+            reader = csv.DictReader(f)
+            if 'target_n' not in reader.fieldnames:
+                raise ValueError('This checkpoint predates the equal-size sweep. Choose a new output file.')
+            for row in reader:
+                if row['kind'] == 'wpt':
+                    n = int(row['n'])
+                    if (int(row['target_n'] or 0) != n or int(row['paths']) != n // int(row['steps'])
+                            or not 0 <= float(row['dual_gap']) < 3e-12):
+                        raise ValueError(f'Invalid equal-size WPT checkpoint entry {key(row)}')
                 if key(row) in done or not 0<float(row['error'])<10 or not 0<=float(row['max_residual'])<1e-5:
                     raise ValueError(f'Invalid checkpoint entry {key(row)}')
                 done.add(key(row))
@@ -157,7 +174,7 @@ def main():
                             row['seconds'] = time.monotonic()-start
                             if args.replay:
                                 row['change'] = float(row['error'])-float(saved[job]['error'])
-                            writer = csv.DictWriter(f,fieldnames=row)
+                            writer = csv.DictWriter(f,fieldnames=row,lineterminator='\n')
                             if not f.tell():
                                 writer.writeheader()
                             writer.writerow(row)

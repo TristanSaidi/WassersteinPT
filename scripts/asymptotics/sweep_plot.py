@@ -73,7 +73,7 @@ def draw_medians(ax, sizes, median, lower, upper):
 
 def save_records(path, records):
     with path.open("w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=records[0].keys())
+        writer = csv.DictWriter(file, fieldnames=records[0].keys(), lineterminator="\n")
         writer.writeheader()
         writer.writerows(records)
 
@@ -190,7 +190,8 @@ def draw_figure(data, key, output):
     y_label = (r"$\Vert\widehat{\Pi}_{\mu_0}v-\Pi_{\mu_0}v\Vert_{L^2(\mu_0)}$"
                if key == "rkhs" else r"$\Vert\widehat v_N-v_1\Vert_{L^2(\mu_1)}$")
     fig.text(0.012, 0.55, y_label, rotation=90, ha="left", va="center", fontsize=10)
-    fig.text(0.54, 0.135, r"Number of source samples $n$", ha="center", va="center", fontsize=10)
+    label = r"Observations per distribution $n$" if key == "wpt" else r"Number of source samples $n$"
+    fig.text(0.54, 0.135, label, ha="center", va="center", fontsize=10)
 
     handles = [
         Line2D([], [], color=GREEN, marker="o", ms=3.5, markerfacecolor="white", lw=0.9,
@@ -218,6 +219,8 @@ def make_plots(directory):
     directory = Path(directory)
     data = np.atleast_1d(np.genfromtxt(directory / "trials_dimensions.csv",
                                       delimiter=",", names=True))
+    if not np.array_equal(data["target_n"], data["n"]):
+        raise ValueError("The WPT sweep requires equal sample sizes.")
     with mpl.rc_context(STYLE):
         rkhs, rkhs_medians = draw_figure(data, "rkhs", directory)
         wpt, wpt_medians = draw_figure(data, "wpt", directory)

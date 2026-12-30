@@ -46,6 +46,8 @@ def check_grid(keys):
 def read_panels():
     data = np.genfromtxt(ROOT / "trials_dimensions.csv", delimiter=",", names=True)
     check_grid(list(zip(data["d"], data["n"], data["replicate"])))
+    if not np.array_equal(data["target_n"], data["n"]):
+        raise ValueError("The WPT sweep requires equal sample sizes.")
     if not np.all((data["s"] == 18) & (data["tau"] == 19)):
         raise ValueError("The ellipsoid sweep must use smoothness s=18.")
     torus_projection = np.genfromtxt(ROOT / "torus/dimension_sweep/projection_trials.csv",
@@ -128,6 +130,10 @@ def _legend_handles(transport):
     return handles
 
 
+def _sample_label(transport):
+    return r"Observations per distribution $n$" if transport else r"Number of source observations $n$"
+
+
 def plot_grid(kind, panels, outfile, ylim, *, sizes=SIZES):
     transport = kind in ("euclidean", "torus")
     fig, axes = plt.subplots(2, 3, sharex=True, sharey=True, figsize=(7.12, 4.86))
@@ -139,7 +145,7 @@ def plot_grid(kind, panels, outfile, ylim, *, sizes=SIZES):
         ax.tick_params(axis="x", labelbottom=i >= 2 or sizes != SIZES)
     y_label = ("Transport error " if transport else "Projection error ") + ERROR_NORMS[kind]
     fig.text(.012, .535, y_label, rotation=90, ha="left", va="center", fontsize=10)
-    fig.text(.537, .018, r"Number of source observations $n$", ha="center", fontsize=10)
+    fig.text(.537, .018, _sample_label(transport), ha="center", fontsize=10)
     handles = _legend_handles(transport)
     axes.flat[5].set_axis_off()
     axes.flat[5].legend(handles=handles, loc="center left", frameon=False, fontsize=8.5,
@@ -165,7 +171,7 @@ def plot_domains(panels, pages, outfile, ylim, *, sizes):
         y = axes[row, 0].get_position().y0 + axes[row, 0].get_position().height / 2
         fig.text(.024, y, domain, ha="center", va="center", fontsize=14)
         fig.text(.060, y, ERROR_NORMS[page], rotation=90, ha="center", va="center", fontsize=10)
-    fig.text(.56, .105, r"Number of source observations $n$", ha="center", fontsize=10)
+    fig.text(.56, .105, _sample_label(transport), ha="center", fontsize=10)
     handles = _legend_handles(transport)
     fig.legend(handles=handles, frameon=False, ncol=len(handles), loc="lower center",
                bbox_to_anchor=(.5, .008), handlelength=1.65, columnspacing=.85,
@@ -211,7 +217,7 @@ DESIGN = {
 }
 TRANSPORT_TUNING = r"""For $s=18$, the step count is
 $N=\max\{2,\operatorname{round}(1.5\,n^{s/(5s+2d)})\}$.
-Each step uses $m=2\lfloor n/(2N)\rfloor$ incoming paths and ridge $0.1\,m^{-2s/(2s+d)}$."""
+Each step uses $m=\lfloor n/N\rfloor$ incoming paths and ridge $0.1\,m^{-2s/(2s+d)}$."""
 DETAILS = {
     "rkhs": r"""The Mat\'ern potential kernel has Sobolev order $19$ and length scale $0.5$.
     With $s=18$, the ridge is $\lambda_n=0.1\,n^{-2s/(2s+d)}$.
@@ -223,11 +229,11 @@ DETAILS = {
     bound exponent $-s/(2s+d)$, anchored at the first median. The $L^2(\nu)$ error uses
     4,096 scrambled Sobol points drawn independently of the training sample. Pages 5--6 extend
     the $d=16$ experiment to 50,000 observations.""",
-    "euclidean": r"""Exact quadratic transport matches $n$ source observations to $n/2$ target
-    observations. The estimator averages incoming velocities with their coupling weights and fits
+    "euclidean": r"""Exact quadratic transport matches $n$ source observations to $n$ target
+    observations one to one. The estimator transfers one velocity along each path and fits
     a Mat\'ern RKHS gradient at each step. """ + TRANSPORT_TUNING,
     "torus": r"""The empirical coupling uses squared shortest-path distances on the torus
-    between $n$ source and $n/2$ target observations. Each step uses mass-weighted aggregation
+    between two samples of size $n$. Each step uses a block of matched paths
     and a periodic Mat\'ern RKHS gradient fit. """ + TRANSPORT_TUNING,
 }
 WPT_GUIDE = r"""The dashed line uses $-s/(5s+2d)$, anchored at the first median.

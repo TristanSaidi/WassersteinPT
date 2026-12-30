@@ -7,7 +7,7 @@ Use from the repository root via "from src.wpt import empirical_wpt".
     field = empirical_wpt(source, target, initial_velocity, rng=42)
     transported_velocity = field(query_points)
 
-The study uses equal atom weights, two source observations per target,
+The study uses equal atom weights, one source observation per target,
 and a length-0.5 Matérn potential of Sobolev order 19.
 """
 
@@ -52,7 +52,7 @@ def target_potential(x,y,torus):
     for j in range(x.shape[1]):
         order = np.argsort(y[:, j])
         knots = y[order, j]
-        matched = np.sort(x[:, j]).reshape(-1, 2).mean(axis=1)
+        matched = np.sort(x[:, j])
         gradient = 2 * (knots - matched)
         spacing = np.diff(knots, append=knots[0] + 1)
         average = (gradient + np.roll(gradient, -1)) / 2
@@ -62,9 +62,12 @@ def target_potential(x,y,torus):
 
 
 def _coupling(x, y, torus, backend, threads=4):
+    """Return the source index for each target and the mean duality gap."""
+    if x.shape != y.shape or len(x) < 2:
+        raise ValueError("Expected equal sample sizes of at least two in a common dimension")
     lib = ct.CDLL(str(backend))
-    lib.assign.restype = ct.c_double
-    lib.assign.argtypes = [ct.c_int]*3 + [F64]*3 + [I32,ct.c_int,ct.c_int]
+    lib.assign_equal.restype = ct.c_double
+    lib.assign_equal.argtypes = [ct.c_int]*3 + [F64]*3 + [I32,ct.c_int,ct.c_int]
     n, d = x.shape
     if not torus:
         # Scaling adds only row and column potentials to squared costs.
@@ -72,13 +75,14 @@ def _coupling(x, y, torus, backend, threads=4):
         scale = np.sqrt(np.divide(sx, sy, out=np.ones_like(sx), where=(sx > 0) & (sy > 0)))
         x, y = x/scale, y*scale
     potential = target_potential(x, y, torus)
-    pairs = np.empty((len(y),2), dtype=np.int32)
+    permutation = np.empty(n, dtype=np.int32)
+    target_columns = np.ascontiguousarray(y.T)
     for count in (48 if d<=4 else 32, 96, 192, 384):
-        gap = lib.assign(n, d, int(torus), x, np.ascontiguousarray(y.T), potential,
-                         pairs, count, threads)
+        gap = lib.assign_equal(n, d, int(torus), x, target_columns, potential,
+                               permutation, count, threads)
         if 0 <= gap < 3e-12:
-            np.testing.assert_array_equal(np.sort(pairs.ravel()), np.arange(n))
-            return pairs, gap
+            np.testing.assert_array_equal(np.sort(permutation), np.arange(n))
+            return permutation, gap
     raise ArithmeticError(f'no full assignment certificate at n={n}, d={d}, gap={gap}')
 
 
@@ -122,7 +126,7 @@ def empirical_wpt(source, target, initial_velocity, *, periodic=False, steps=Non
                   rng=None, threads=4):
     """Return a callable endpoint field from the empirical transport plan.
 
-    The inputs are (n, d) and (n/2, d) arrays for d in {2, 4, 8, 12, 16}.
+    Both samples are (n, d) arrays for d in {2, 4, 8, 12, 16}.
     Use the Euclidean unit ball or set periodic=True for the unit flat torus.
     initial_velocity accepts a batch of points and returns a vector per row.
     It may also be an array of velocities aligned with the source rows.
@@ -131,8 +135,8 @@ def empirical_wpt(source, target, initial_velocity, *, periodic=False, steps=Non
     x = _points(source, periodic)
     y = _points(target, periodic)
     n, d = x.shape
-    if n != 2 * len(y) or len(y) < 2 or y.shape[1] != d:
-        raise ValueError("Expected two sources per target and at least two targets in a common dimension")
+    if x.shape != y.shape or n < 2:
+        raise ValueError("Expected equal sample sizes of at least two in a common dimension")
     threads = _threads(threads)
     if steps is None:
         steps = _steps(n, d)
@@ -144,24 +148,24 @@ def empirical_wpt(source, target, initial_velocity, *, periodic=False, steps=Non
             raise ValueError("Expected one finite initial velocity per source")
 
     lib = solve.backend(HERE / "kernel.so")
-    pairs, _ = _coupling(x, y, periodic, HERE / "assignment.so", threads)
-    field, _, _ = _transport(x, y, initial_velocity, periodic, steps, rng, pairs, lib, threads)
+    permutation, _ = _coupling(x, y, periodic, HERE / "assignment.so", threads)
+    field, _, _ = _transport(x, y, initial_velocity, periodic, steps, rng, permutation, lib, threads)
     return field
 
 
-def _transport(x, y, initial_velocity, periodic, steps, rng, pairs, lib, threads, verbose=False):
+def _transport(x, y, initial_velocity, periodic, steps, rng, permutation, lib, threads, verbose=False):
     """Advance a supplied plan and retain solver diagnostics for the sweeps."""
     d = x.shape[1]
     rng = np.random.default_rng(rng)
-    groups = len(y) // steps
-    ridge = _ridge(2 * groups, d)
+    paths = len(y) // steps
+    ridge = _ridge(paths, d)
     max_residual = iterations = 0
-    blocks = rng.permutation(len(y))[:steps*groups].reshape(steps, groups)
+    blocks = rng.permutation(len(y))[:steps*paths].reshape(steps, paths)
     field = None
     for j, block in enumerate(blocks):
-        indices = pairs[block].ravel()
+        indices = permutation[block]
         starts = x[indices]
-        delta = np.repeat(y[block], 2, axis=0) - starts
+        delta = y[block] - starts
         if periodic:
             delta -= np.floor(delta + 0.5)
         previous = starts + (j / steps) * delta
@@ -177,9 +181,8 @@ def _transport(x, y, initial_velocity, periodic, steps, rng, pairs, lib, threads
             raise ValueError("The velocity field must return one vector per input point")
 
         if j + 1 == steps:
-            # Both incoming edges have mass 1/n. Condition on the destination.
+            # Each target receives exactly one velocity under the permutation.
             centers = y[block]
-            values = values.reshape(-1, 2, d).mean(axis=1)
         else:
             centers = starts + ((j + 1) / steps) * delta
             if periodic:

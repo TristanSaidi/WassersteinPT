@@ -24,7 +24,7 @@ from src.wpt import empirical_wpt, project
 
 rng = np.random.default_rng(17)
 source = rng.uniform(-0.5, 0.5, (128, 2))
-target = rng.uniform(-0.5, 0.5, (64, 2))
+target = rng.uniform(-0.5, 0.5, (128, 2))
 velocity = source[:, ::-1]
 
 initial_field = project(source, velocity)
@@ -32,7 +32,7 @@ endpoint_field = empirical_wpt(source, target, velocity, rng=42)
 transported = endpoint_field(target)
 ```
 
-Both functions return callable vector fields. The supported dimensions are 2, 4, 8, 12 and 16. Points lie in the Euclidean unit ball by default. Use `periodic=True` for the unit flat torus. Empirical WPT uses equal weights and two source points per target, with at least two targets. Its initial velocity may be a function or an array aligned with the source.
+Both functions return callable vector fields. The supported dimensions are 2, 4, 8, 12 and 16. Points lie in the Euclidean unit ball by default. Use `periodic=True` for the unit flat torus. Empirical WPT takes two equally weighted samples of the same size, with at least two points each. A one-to-one squared-cost assignment transfers one velocity to each target. Its initial velocity may be a function or an array aligned with the source.
 
 ## Rebuild the log-log plots
 

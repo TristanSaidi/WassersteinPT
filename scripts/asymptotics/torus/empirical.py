@@ -79,8 +79,8 @@ def paired_sources(source, target):
 def empirical_wpt(source, target, steps, rng, ridge_factor=0.1, s=4, *, projector=fit_gradient):
     """Fit the empirical WPT arm and return a callable Eulerian endpoint field.
 
-    The experiment uses n source observations and n/2 target observations.
-    Equal-size endpoint samples also work. Each step gets disjoint target
+    The sweep uses n observations at each endpoint. The general helper also
+    supports integral source-to-target ratios. Each step gets disjoint target
     groups, so the final projection includes all the paths arriving at each
     selected destination. All projections share the empirical endpoint plan.
     projector(centers, responses, ridge) must return a periodic gradient field
