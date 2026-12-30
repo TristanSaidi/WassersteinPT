@@ -60,6 +60,10 @@ names = param_names(x0.shape[1])
 
 Run `python -m scripts.inference.report` to rebuild the archived coverage figure. See the [inference guide](scripts/inference/README.md) for a small simulation and the full study settings.
 
+## Single-cell forecasts
+
+The [single-cell study](scripts/single_cell/README.md) reproduces the organoid and microglia tables and UMAPs. It uses the [weighted Matérn projector](src/wpt/matern.py) with the transport loop in `src.cf_recon`. Both the study and the exploratory notebooks now compute $W_2$ using squared Euclidean costs. The [summary](scripts/single_cell/results/summary.csv) separates the three-draw medians from the larger single draw.
+
 ## Notebook API
 
 Empirical transport in `src.pt` uses a Gaussian RKHS gradient with random Fourier features when `project=True`. The function `project_tan` now calls the same projector as `project_tan_rkhs`. The graph Laplacian projection and its tuning options have been removed. Set `project=False` to transport without projection. Use `project_args={"seed": 42, "n_rff": 1000}` to fix the random features.

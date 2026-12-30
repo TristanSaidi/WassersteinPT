@@ -4,3 +4,4 @@ __pycache__/
 /src/wpt/*.so
 /scripts/asymptotics/output/
 /scripts/inference/output/
+/scripts/single_cell/output/

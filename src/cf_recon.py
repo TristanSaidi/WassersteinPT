@@ -1,8 +1,9 @@
 import numpy as np
 from src.pt import *
 import copy
+from collections.abc import Callable
 
-def reconstruct_cf(control: list, cf_0: np.ndarray, n: int = 10, project: bool = False, project_args: dict | None = None, tol: float = 1e-8):
+def reconstruct_cf(control: list, cf_0: np.ndarray, n: int = 10, project: bool | Callable = False, project_args: dict | None = None, tol: float = 1e-8):
     """
     Reconstructs the counterfactual (CF) from the control and the initial CF (cf_0).
 
@@ -10,8 +11,8 @@ def reconstruct_cf(control: list, cf_0: np.ndarray, n: int = 10, project: bool =
     - control: list of control samples (each sample is a numpy array)
     - cf_0: initial counterfactual (numpy array)
     - n: approximation resolution
-    - project: fit an RKHS gradient at each step when True
-    - project_args: optional keyword arguments for project_tan_rkhs
+    - project: True fits a Gaussian RKHS gradient, or supply a tangent projector
+    - project_args: optional keyword arguments for the projector
     - tol: tolerance for support alignment in parallel transport (increase for high-dimensional or noisy data)
 
     Returns:

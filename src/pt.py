@@ -201,7 +201,13 @@ def quadratic_coupling(src, dst, cost):
 
     # compute the optimal transport map from src to dst with cost function cost
     cost_sq = cost ** 2
-    gamma = ot.emd(src, dst, M=cost_sq)
+    gamma, status = ot.emd(src, dst, M=cost_sq, numItermax=10_000_000, log=True)
+    if status["result_code"] != 1 or status.get("warning"):
+        raise RuntimeError(f"Quadratic OT failed: {status['warning']}")
+    if (not np.isfinite(gamma).all() or gamma.min() < 0
+            or np.max(np.abs(gamma.sum(axis=1) - src)) > 1e-9
+            or np.max(np.abs(gamma.sum(axis=0) - dst)) > 1e-9):
+        raise ArithmeticError("Invalid quadratic OT plan or marginals")
     # Convert to sparse immediately to avoid holding the full (n x m) dense
     # matrix downstream — the OT plan is typically supported on a map so
     # the sparse representation is O(n) rather than O(n*m).
@@ -358,13 +364,18 @@ class W2EuclideanTangent(Tangent):
 
     def parallel_transport(self, src: EmpiricalMeasure, dst: EmpiricalMeasure,
                            n=1, project=False, tol=1e-8, project_args=None):
-        """Advect velocities and optionally fit a Gaussian RKHS gradient at each step."""
+        """Advect velocities, optionally projecting after each step.
+
+        True fits a Gaussian random-feature gradient. A callable receives
+        the transported velocity tangent and returns its projection.
+        """
         if not isinstance(n, (int, np.integer)) or n < 1:
             raise ValueError("n must be a positive integer")
         tangent = barycentric_projection_tangent(self) if self.coupling is not None else self
         geodesic_tangent = wasserstein_logmap(src, dst)
-        if project:
-            options = dict(project_args or {})
+        projector = project if callable(project) else project_tan_rkhs
+        options = dict(project_args or {})
+        if project and not callable(project):
             if not options.pop("rkhs", True):
                 raise ValueError("Only RKHS projection is supported. Use project=False to disable it.")
             if options.get("return_projector"):
@@ -384,7 +395,7 @@ class W2EuclideanTangent(Tangent):
             increment = interp_tan(geodesic_tangent, step / n, (step + 1) / n)
             tangent = parallel_transport_incremental(tangent, increment, tol=tol)
             if project:
-                tangent = project_tan_rkhs(tangent, **options)
+                tangent = projector(tangent, **options)
         return tangent
 
 
