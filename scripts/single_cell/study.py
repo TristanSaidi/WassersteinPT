@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from hashlib import sha256
 from io import BytesIO
@@ -26,7 +27,9 @@ GROUPS = {
             "8354b4da70e06ab3ac50871b1f0a2ea9eb90c6775424283bccd47d86a2b22096"),
 }
 DIMS = (2, 3, 5, 7, 10, 15, 20)
-DRAWS = ((1024, 42), (1024, 43), (1024, 44), (2048, 42))
+PRIMARY_CAP = 5120
+CHECK_CAP = 2048
+DRAWS = ((PRIMARY_CAP, 42), (PRIMARY_CAP, 43), (PRIMARY_CAP, 44), (CHECK_CAP, 42))
 
 
 def read_clouds(source, condition):
@@ -106,11 +109,14 @@ def run_case(job):
                 methods["day3_carry_forward"] = target[0], np.ones(len(target[0]))
             for method, (x, weights) in methods.items():
                 scores.append(dict(**key, time=time, method=method, w2=w2(x, weights, target[i])))
-        if pcs == 15 and seed == 42 and cap == 1024:
-            np.savez_compressed(out / f"{condition}.npz", **{
+        if pcs == 15 and seed == 42 and cap == PRIMARY_CAP:
+            clouds = out / f"{condition}.npz"
+            tmp = clouds.with_suffix(".tmp.npz")
+            np.savez_compressed(tmp, **{
                 f"{role}_{i}": a for role, group in (("control", control), ("target", target),
                                                       ("forecast", [m.locs for m in curve]))
                 for i, a in enumerate(group)})
+            tmp.replace(clouds)
     return scores, [dict(**key, step=i, **row) for i, row in enumerate(fits, 1)]
 
 
@@ -121,11 +127,38 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def checkpointed_case(job, resume):
+    """Reuse only completed cases from this sample design and implementation."""
+    condition, cap, seed, pcs, samples, out = job
+    checkpoint = out / "cases" / f"{condition}-{cap}-{seed}-{pcs}.json"
+    checkpoint.parent.mkdir(exist_ok=True)
+    digest = sha256()
+    for path in (Path(__file__), Path(__file__).parents[2] / "src" / "pt.py",
+                 Path(__file__).parents[2] / "src" / "cf_recon.py",
+                 Path(__file__).parents[2] / "src" / "wpt" / "matern.py"):
+        digest.update(path.read_bytes())
+    for cloud in samples:
+        digest.update(str(cloud.shape).encode())
+        digest.update(cloud.tobytes())
+    save_clouds = pcs == 15 and seed == 42 and cap == PRIMARY_CAP
+    if resume and checkpoint.exists() and (not save_clouds or (out / f"{condition}.npz").exists()):
+        data = json.loads(checkpoint.read_text())
+        if data["digest"] == digest.hexdigest():
+            return data["scores"], data["fits"]
+
+    scores, fits = run_case(job)
+    tmp = checkpoint.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(scores=scores, fits=fits, digest=digest.hexdigest()), allow_nan=False))
+    tmp.replace(checkpoint)
+    return scores, fits
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="WPT_bundle.zip or its extracted WPT/scRNA-seq directory")
     parser.add_argument("--out", type=Path, default=HERE / "output")
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--resume", action="store_true", help="Reuse completed forecasts in the output directory")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     jobs, manifest = [], []
@@ -136,9 +169,11 @@ def main():
             manifest.extend(indices)
             jobs.extend((condition, cap, seed, pcs, samples, args.out) for pcs in DIMS)
     write_csv(args.out / "draws.csv", manifest)
-    jobs.sort(key=lambda j: (j[1], j[2], j[3] != 15, j[3]))
-    with ProcessPoolExecutor(args.workers) as pool:
-        futures = {pool.submit(run_case, job): job[:4] for job in jobs}
+    # Interleave conditions and run the figure panels early.
+    jobs.sort(key=lambda j: (j[1] != PRIMARY_CAP, j[2], j[3] != 15, j[3]))
+    # Release dense transport workspaces between cases on memory-limited machines.
+    with ProcessPoolExecutor(args.workers, max_tasks_per_child=1) as pool:
+        futures = {pool.submit(checkpointed_case, job, args.resume): job[:4] for job in jobs}
         done = {}
         for future in as_completed(futures):
             case = futures[future]

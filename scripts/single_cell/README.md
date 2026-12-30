@@ -13,7 +13,7 @@ python -m scripts.single_cell.report
 python -m scripts.single_cell.figures --redraw
 ```
 
-The output directory contains a summary CSV, six LaTeX tabular blocks (three for each cap), and the manuscript figures `kanton_imputed.png` and `tansley_imputed.png`. The 1,024-cell tables report the median of three scores per method. The 2,048-cell tables are a separate check on one larger draw. Bold marks the minimum before rounding within each PC count and time.
+The output directory contains a summary CSV, six LaTeX tabular blocks (three for each cap), and the manuscript figures `kanton_imputed.png` and `tansley_imputed.png`. The 5,120-cell tables report the median of three scores per method. The 2,048-cell tables are a separate check on a subset of the first draw. Bold marks the minimum before rounding within each PC count and time.
 
 ## Rerun from the prepared PCs
 
@@ -30,7 +30,7 @@ The following commands reproduce the two Python 3.12 environments used for the r
 python3.12 -m venv scripts/single_cell/output/transport
 PY=scripts/single_cell/output/transport/bin/python
 "$PY" -m pip install -r scripts/asymptotics/requirements.txt POT==0.9.6.post1
-VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$PY" -m scripts.single_cell.study /path/to/WPT_bundle.zip --workers 3
+VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$PY" -m scripts.single_cell.study /path/to/WPT_bundle.zip --workers 2 --resume
 "$PY" -m scripts.single_cell.report
 
 python3.12 -m venv scripts/single_cell/output/layout
@@ -39,9 +39,11 @@ UMAP_PY=scripts/single_cell/output/layout/bin/python
 NUMBA_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$UMAP_PY" -m scripts.single_cell.figures
 ```
 
+Each completed forecast leaves a checkpoint in `output/cases/`. Use the same command after an interruption. The driver verifies the input clouds and code before reusing a checkpoint. Two workers keep memory use down on the 24 GB Mac. With other memory-intensive applications running, use `--workers 1`.
+
 ## Design and scoring
 
-For each condition, a group of size $n$ contributes $\mathrm{round}(n C/N)$ cells without replacement, where $N$ is the largest of the six group sizes. The primary cap $C=1024$ uses seeds 42, 43 and 44. The $C=2048$ check extends the same permutations at seed 42. All methods and PC counts use identical rows per draw. Variation across seeds measures sensitivity to subsampling. These draws share biological donors.
+For each condition, a group of size $n$ contributes $\mathrm{round}(n C/N)$ cells without replacement, where $N$ is the largest of the six group sizes. The primary cap $C=5120$ uses seeds 42, 43 and 44. The $C=2048$ check takes a shorter prefix of each seed-42 permutation. All methods and PC counts use identical rows per draw. Variation across seeds measures sensitivity to subsampling. These draws share biological donors.
 
 - Matérn WPT calls [reconstruct_cf](../../src/cf_recon.py) with two transport substeps per interval and a [weighted gradient fit](../../src/wpt/matern.py) at each substep. The normalized kernel has Sobolev order 19 and length 0.5 in units of the weighted root mean square radius. With normalized masses $w_i$, the ridge is $0.1 n_{\rm eff}^{-36/(36+d)}$, where $n_{\rm eff}=1/\sum_i w_i^2$ and $d$ counts PCs. The fit uses the full kernel, with a direct or preconditioned iterative solve.
 - In Kanton, mean shift translates the early human cloud by the cumulative change in the chimpanzee mean. In Tansley, it translates the contemporaneous female cloud by the initial male minus female mean. Carry-forward reuses the day-3 male cloud within the same condition.

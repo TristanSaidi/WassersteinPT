@@ -1,4 +1,4 @@
-"""Validate all W2 scores and make tables for the primary and larger runs."""
+"""Validate all W2 scores and make tables for the primary and sensitivity runs."""
 
 import argparse
 import csv

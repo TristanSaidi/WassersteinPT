@@ -55,9 +55,9 @@ def plot(embeddings, output):
             for t in range(3):
                 ax = fig.add_subplot(grid[i, t])
                 ax.set_facecolor("#f8f9fa")
-                ax.scatter(*all_xy.T, s=1.25, c="#c2ccd3", alpha=0.38, linewidths=0)
+                ax.scatter(*all_xy.T, s=0.56, c="#c2ccd3", alpha=0.29, linewidths=0)
                 points = parts[f"{role}_{t}"]
-                ax.scatter(*points.T, s=3.5 if microglia else 4.6, c=color, alpha=0.76, linewidths=0)
+                ax.scatter(*points.T, s=1.4 if microglia else 1.85, c=color, alpha=0.67, linewidths=0)
                 ax.set(xlim=center[0]+ratio*np.array([-radius, radius]),
                        ylim=center[1]+np.array([-radius, radius]), xticks=[], yticks=[])
                 for spine in ax.spines.values():

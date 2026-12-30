@@ -2,12 +2,15 @@
 
 import csv
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from importlib.util import find_spec
 
 import numpy as np
 
 from scripts.single_cell.report import summarize
-from scripts.single_cell.study import HERE, draw, forecast, w2
+from scripts.single_cell.study import CHECK_CAP, HERE, PRIMARY_CAP, checkpointed_case, draw, forecast, w2
 
 
 class SingleCellTests(unittest.TestCase):
@@ -35,6 +38,30 @@ class SingleCellTests(unittest.TestCase):
         large, _ = draw(clouds, "SNI", 60, 42)
         for x, y in zip(small, large):
             self.assertTrue(np.isin(x, y).all())
+
+    def test_resume(self):
+        with TemporaryDirectory() as folder, patch("scripts.single_cell.study.run_case") as run:
+            sample = np.ones((6, 3))
+            job = ("Sham", PRIMARY_CAP, 43, 3, [sample], Path(folder))
+            run.return_value = ([{"w2": 1.25}], [{"step": 1}])
+            self.assertEqual(checkpointed_case(job, True), run.return_value)
+            self.assertEqual(checkpointed_case(job, True), run.return_value)
+            self.assertEqual(run.call_count, 1)
+            sample[0, 0] = 0
+            checkpointed_case(job, True)
+            self.assertEqual(run.call_count, 2)
+
+    def test_archived_design(self):
+        with (HERE / "results" / "draws.csv").open() as f:
+            groups = list(csv.DictReader(f))
+        for cond in ("organoid", "Sham", "SNI"):
+            for cap, seeds in ((PRIMARY_CAP, {42, 43, 44}), (CHECK_CAP, {42})):
+                panel = [r for r in groups if r["condition"] == cond and int(r["cap"]) == cap]
+                self.assertEqual({int(r["seed"]) for r in panel}, seeds)
+                for seed in seeds:
+                    draw = [int(r["kept"]) for r in panel if int(r["seed"]) == seed]
+                    self.assertEqual(len(draw), 6)
+                    self.assertEqual(max(draw), cap)
 
     def test_archived_summary(self):
         with (HERE / "results" / "scores.csv").open() as f:
