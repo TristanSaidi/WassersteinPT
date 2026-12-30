@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+/.venv-asymptotics/
+/src/wpt/*.so
+/scripts/asymptotics/output/
