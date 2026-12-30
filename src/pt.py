@@ -1,43 +1,10 @@
 import numpy as np
-import matplotlib.pyplot as plt
-import scipy.stats as stats
 import scipy.linalg as linalg
-from scipy.spatial import cKDTree
-import ot
-import numpy as np
-import scipy.sparse.linalg as spla
 import scipy.sparse as sp
-from scipy.sparse.csgraph import connected_components
-# import warnings
-import warnings
-# change to latex font
+from scipy.spatial import cKDTree
 
-def _default_compact_kernel(t):
-    """
-    Compactly supported kernel on R_+ with support [0,1].
-    Input: t = ||x_i-x_j||^2 / h^2.
-    """
-    t = np.asarray(t, dtype=float)
-    out = 1.0 - t
-    out[out < 0.0] = 0.0
-    return out
+from .wpt import gaussian
 
-
-PROJECT_ARGS_DEFAULTS = dict(
-    h=None,
-    h_r=None,
-    kernel=_default_compact_kernel,
-    alpha_reg=0.0,
-    min_neighbors=15,
-    k_bandwidth=25,
-    mixing_param=1.0,
-    # RKHS-specific
-    rkhs=True,
-    sigma=None,
-    lam=1e-4,
-    jitter=1e-10,
-    n_rff=1000,
-)
 
 def step_gauss_pt(A_t, a_t, B, M_t, sigma_0, stepsize):
     """Advance one Euler step of Gaussian parallel transport for Brenier maps.
@@ -64,13 +31,10 @@ def step_gauss_pt(A_t, a_t, B, M_t, sigma_0, stepsize):
     a_t_new : np.ndarray
         Updated vector component (unchanged in this model).
     """
-    # intermediate objects
-    Q_t = np.linalg.inv(M_t).T @ np.linalg.inv(sigma_0) @ np.linalg.inv(M_t)
-    S_t = (np.eye(len(a_t)) - B)@np.linalg.inv(M_t)
-    # solve \dot{A}Q_t + Q_t \dot{A} = S_t^TA_tQ_t + Q_tA_tS_t
-    lyap = S_t.T @ A_t @ Q_t + Q_t @ A_t @ S_t
-    # solve for \dot{A}
-    dot_A = linalg.solve_sylvester(Q_t, Q_t, lyap)
+    M_inv = np.linalg.inv(M_t)
+    Q_t = M_inv.T @ np.linalg.inv(sigma_0) @ M_inv
+    S_t = (np.eye(len(a_t)) - B) @ M_inv
+    dot_A = gaussian.tangent_derivative(A_t, Q_t, S_t)
     # update A_t using Euler's method
     A_t_new = A_t + dot_A * stepsize
     assert np.allclose(A_t_new, A_t_new.T), "A_t is not symmetric"
@@ -225,12 +189,16 @@ def interp_tan_coupling(tangent, t_0, t_1, eps=0.0):
     return W2EuclideanTangent(src_measure=new_src_measure, locs_dst=uniq1, coupling=coup01)
 
 def cost_euclidean(src, dst):
+    import ot
+
     # compute the cost matrix between src and dst in the Euclidean space
     # ot.dist uses BLAS and avoids materialising the (n, m, d) broadcast tensor
     return ot.dist(src, dst, metric='euclidean')
 
 # general case
 def quadratic_coupling(src, dst, cost):
+    import ot
+
     # compute the optimal transport map from src to dst with cost function cost
     cost_sq = cost ** 2
     gamma = ot.emd(src, dst, M=cost_sq)
@@ -388,134 +356,37 @@ class W2EuclideanTangent(Tangent):
         else:
             raise ValueError("Tangent must be given by either (vels, locs_src) or (coupling, locs_src, locs_dst).")
 
-
-
-
-    def parallel_transport(self, src: EmpiricalMeasure, dst: EmpiricalMeasure, n=1, project=False, tol=1e-8, project_args=PROJECT_ARGS_DEFAULTS):
-        if self.coupling is not None:
-            print("Warning: coupling is being converted to velocity mode via barycentric projection for parallel transport.")
-            tangent = barycentric_projection_tangent(self)
-        else:
-            tangent = self
-        stepsize = 1.0 / n
+    def parallel_transport(self, src: EmpiricalMeasure, dst: EmpiricalMeasure,
+                           n=1, project=False, tol=1e-8, project_args=None):
+        """Advect velocities and optionally fit a Gaussian RKHS gradient at each step."""
+        if not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError("n must be a positive integer")
+        tangent = barycentric_projection_tangent(self) if self.coupling is not None else self
         geodesic_tangent = wasserstein_logmap(src, dst)
-
-        # parse project_args with defaults (graph-based params)
-        h            = project_args.get('h',            PROJECT_ARGS_DEFAULTS['h'])
-        h_r          = project_args.get('h_r',          PROJECT_ARGS_DEFAULTS['h_r'])
-        kernel       = project_args.get('kernel',       PROJECT_ARGS_DEFAULTS['kernel'])
-        alpha_reg    = project_args.get('alpha_reg',    PROJECT_ARGS_DEFAULTS['alpha_reg'])
-        min_neighbors= project_args.get('min_neighbors',PROJECT_ARGS_DEFAULTS['min_neighbors'])
-        k_bandwidth  = project_args.get('k_bandwidth',  PROJECT_ARGS_DEFAULTS['k_bandwidth'])
-        rkhs         = project_args.get('rkhs', False)
-
-        # parse RKHS-specific params
-        sigma    = project_args.get('sigma',    None)
-        lam      = project_args.get('lam',      1e-4)
-        jitter   = project_args.get('jitter',   1e-10)
-        n_rff    = project_args.get('n_rff',    None)
-        rff_seed = project_args.get('rff_seed', None)
-
-        # Pre-compute sigma and RFF features once before the PT loop.
-        # The source support (and thus sigma) is fixed throughout transport.
-        rff_features = None
-        if project and rkhs and n_rff is not None:
-            X_src = np.asarray(tangent.src_measure.locs, dtype=float)
-            d_src = X_src.shape[1]
-            if sigma is None:
-                min_sigma = project_args.get('min_sigma', 1e-8)
-                kq = min(max(2, k_bandwidth + 1), len(X_src))
-                knn_dists, _ = cKDTree(X_src).query(X_src, k=kq)
-                k0 = min(k_bandwidth, len(X_src) - 1)
-                kth = knn_dists[:, k0]
-                sigma = max(float(np.mean(kth[np.isfinite(kth)])), float(min_sigma))
-            rng = np.random.default_rng(rff_seed)
-            Omega_pre = rng.standard_normal((n_rff, d_src)) / float(sigma)
-            b_pre     = rng.uniform(0.0, 2.0 * np.pi, n_rff)
-            rff_features = (Omega_pre, b_pre)
-
-        for iter in range(n):
-            t_0 = iter * stepsize
-            t_1 = (iter + 1) * stepsize
-
-            incremental_tangent = interp_tan(geodesic_tangent, t_0, t_1)
-
-            tangent = parallel_transport_incremental(
-                tangent=tangent,
-                incremental_tangent=incremental_tangent,
-                tol=tol,
-            )
-            if project:
-                tangent = project_tan_helper(
-                    rkhs=rkhs,
-                    tangent=tangent,
-                    # graph-based
-                    h=h, h_r=h_r, kernel=kernel,
-                    alpha_reg=alpha_reg, min_neighbors=min_neighbors,
-                    k_bandwidth=k_bandwidth,
-                    # RKHS (passed through to project_tan_rkhs)
-                    sigma=sigma, lam=lam, jitter=jitter,
-                    n_rff=n_rff, rff_features=rff_features,
+        if project:
+            options = dict(project_args or {})
+            if not options.pop("rkhs", True):
+                raise ValueError("Only RKHS projection is supported. Use project=False to disable it.")
+            if options.get("return_projector"):
+                raise ValueError("Call project_tan_rkhs directly to return a fitted projector.")
+            # Reuse the bandwidth and Fourier basis along the path.
+            if options.get("sigma") is None:
+                options["sigma"] = choose_sigma_knn(
+                    tangent.src_measure.locs, options.get("k_bandwidth", 25),
+                    options.get("min_sigma", 1e-8),
                 )
+            if "rff_seed" in options:
+                options["seed"] = options.pop("rff_seed")
+            if options.get("seed") is None:
+                options["seed"] = np.random.SeedSequence()
 
+        for step in range(n):
+            increment = interp_tan(geodesic_tangent, step / n, (step + 1) / n)
+            tangent = parallel_transport_incremental(tangent, increment, tol=tol)
+            if project:
+                tangent = project_tan_rkhs(tangent, **options)
         return tangent
 
-
-
-def _solve_potential_with_gauge(L, g, ridge=0.0):
-    """
-    Solve L U = g with global mean-zero gauge 1^T U = 0.
-
-    If the graph is disconnected, raise a warning and stop.
-    """
-
-    N = L.shape[0]
-    g = np.asarray(g, dtype=float).reshape(-1)
-
-    if g.shape[0] != N:
-        raise ValueError("g must have shape (N,)")
-
-    # Check connectivity
-    n_comp, labels = connected_components(L, directed=False, connection="weak")
-
-    if n_comp > 1:
-        warnings.warn(
-            f"Graph has {n_comp} connected components. "
-            "Projection requires connected graph. Aborting.",
-            RuntimeWarning,
-        )
-        raise RuntimeError("Graph is disconnected.")
-
-    # Optional ridge (numerical stability only)
-    if ridge > 0:
-        L = (L + ridge * sp.eye(N, format="csr")).tocsr()
-
-    # KKT system:
-    # [L  1][U] = [g]
-    # [1^T 0][λ]   [0]
-
-    one = np.ones(N, dtype=float)
-    one_col = sp.csr_matrix(one.reshape(-1, 1))
-
-    top = sp.hstack([L, one_col], format="csr")
-    bottom = sp.hstack([one_col.T, sp.csr_matrix((1, 1))], format="csr")
-    KKT = sp.vstack([top, bottom], format="csr")
-
-    rhs = np.zeros(N + 1, dtype=float)
-    rhs[:N] = g
-    rhs[N] = 0.0
-
-    sol = spla.spsolve(KKT, rhs)
-    U = np.asarray(sol[:N], dtype=float)
-
-    # numerical cleanup
-    U -= U.mean()
-
-    return U
-
-import numpy as np
-import scipy.linalg as linalg
-from scipy.spatial import cKDTree
 
 def choose_sigma_knn(X, k_bandwidth=25, min_sigma=1e-8):
     X = np.asarray(X, dtype=float)
@@ -607,29 +478,15 @@ class GaussianGradientRFFProjector:
         S = self.feature_jacobian_terms(X)      # (n, D)
         Omega = self.Omega                      # (D, d)
 
-        # G_i^T G_i contribution:
-        #   G_i beta = - sum_r beta_r S[i,r] omega_r
-        # Hence
-        #   G_i^T G_i = (Omega Omega^T) \odot (S_i S_i^T)
-        OOT = Omega @ Omega.T                   # (D, D)
-
-        M = np.zeros((D, D), dtype=float)
-        rhs = np.zeros(D, dtype=float)
-
-        for i in range(n):
-            si = S[i]                           # (D,)
-            vi = V[i]                           # (d,)
-            GiTGi = np.outer(si, si) * OOT
-            M += w[i] * GiTGi
-
-            # G_i^T v_i = - s_i \odot (Omega v_i)
-            rhs += -w[i] * si * (Omega @ vi)
-
-        M += (lam + jitter) * np.eye(D)
+        # Sum the weighted Jacobian products without a dense matrix per point.
+        weighted = w[:, None] * S
+        M = (S.T @ weighted) * (Omega @ Omega.T)
+        rhs = -np.sum(weighted * (V @ Omega.T), axis=0)
+        M.flat[::D + 1] += lam + jitter
 
         try:
             self.beta = linalg.solve(M, rhs, assume_a='sym')
-        except Exception:
+        except linalg.LinAlgError:
             self.beta = np.linalg.lstsq(M, rhs, rcond=None)[0]
 
         return self
@@ -639,7 +496,8 @@ class GaussianGradientRFFProjector:
         S = self.feature_jacobian_terms(X)      # (n, D)
         # grad f(x_i) = - (S[i] * beta)^T Omega
         return -(S * self.beta[None, :]) @ self.Omega
-    
+
+
 def project_tan_rkhs(
     tangent,
     sigma=None,
@@ -652,6 +510,7 @@ def project_tan_rkhs(
     seed=None,
     return_projector=False,
 ):
+    """Project a weighted velocity field onto Gaussian random-feature gradients."""
     if tangent.coupling is not None:
         tangent_vel = barycentric_projection_tangent(tangent)
     else:
@@ -682,451 +541,9 @@ def project_tan_rkhs(
         return projected_tangent, projector
     return projected_tangent
 
-_PROJECT_TAN_RKHS_KEYS = {'tangent', 'sigma', 'lam', 'sample_weight', 'jitter', 'center_potential', 'k_bandwidth', 'min_sigma', 'n_rff', 'rff_seed', 'debug'}
-_PROJECT_TAN_KEYS = {'tangent', 'h', 'h_r', 'kernel', 'alpha_reg', 'min_neighbors', 'k_bandwidth', 'debug', 'debug_cond_samples', 'd_large_threshold', 'max_mean_degree'}
 
-def project_tan_helper(**kwargs):
-    if kwargs.pop('rkhs', False):
-        filtered = {k: v for k, v in kwargs.items() if k in _PROJECT_TAN_RKHS_KEYS}
-        return project_tan_rkhs(**filtered)
-    else:
-        filtered = {k: v for k, v in kwargs.items() if k in _PROJECT_TAN_KEYS}
-        return project_tan(**filtered)
-
-def project_tan(
-    tangent,
-    h=None,
-    h_r=None,
-    kernel=_default_compact_kernel,
-    alpha_reg=0.0,
-    min_neighbors=15,
-    k_bandwidth=25,
-    debug=False,
-    debug_cond_samples=True,
-    d_large_threshold=12,
-    max_mean_degree=None,
-):
-    """
-    Weighted Helmholtz-Hodge projection with optional debugging.
-
-    Parameters
-    ----------
-    tangent : W2EuclideanTangent
-        Input tangent field. If tangent.coupling is present, barycentric projection
-        is applied first.
-
-    h, h_r : float or None
-        Graph and regression bandwidths. If None, chosen from the mean distance to
-        the k_bandwidth-th nearest neighbor.
-
-    kernel : callable
-        Compactly supported kernel on R_+.
-
-    alpha_reg : float
-        Ridge regularization added to each local linear regression system.
-        Required to be > 0 when d >= d_large_threshold.
-
-    min_neighbors : int
-        Minimum number of neighbors enforced through kNN fallback.
-
-    k_bandwidth : int
-        Used both for automatic bandwidth selection and for kNN fallback.
-
-    debug : bool
-        If True, emit diagnostic print statements.
-
-    debug_cond_samples : bool
-        If True and debug=True, print condition numbers of a few local systems.
-
-    d_large_threshold : int
-        If ambient dimension d >= d_large_threshold, require alpha_reg > 0.
-
-    max_mean_degree : float or None
-        If not None, raise an error when the radius graph mean degree exceeds this.
-        Useful for catching near-complete graphs before memory blows up.
-    """
-
-    def dprint(*args, **kwargs):
-        if debug:
-            print(*args, **kwargs)
-
-    if getattr(tangent, "coupling", None) is not None:
-        tangent = barycentric_projection_tangent(tangent)
-
-    X = np.asarray(tangent.src_measure.locs, dtype=float)
-    V = np.asarray(tangent.vels, dtype=float)
-    N, d = X.shape
-
-    if d >= d_large_threshold and alpha_reg <= 0:
-        raise ValueError(
-            f"project_tan requires alpha_reg > 0 when d >= {d_large_threshold}. "
-            f"Got d={d}, alpha_reg={alpha_reg}."
-        )
-
-    dprint("=" * 80)
-    dprint("[project_tan] start")
-    dprint(f"[project_tan] N={N}, d={d}")
-    dprint(
-        f"[project_tan] requested h={h}, h_r={h_r}, alpha_reg={alpha_reg}, "
-        f"min_neighbors={min_neighbors}, k_bandwidth={k_bandwidth}"
-    )
-
-    # ---------------------------------------------------------
-    # Basic diagnostics on X and V
-    # ---------------------------------------------------------
-    dprint(f"[project_tan] X finite? {np.isfinite(X).all()}")
-    dprint(f"[project_tan] V finite? {np.isfinite(V).all()}")
-
-    if np.isfinite(X).any():
-        dprint(f"[project_tan] X min/max = {np.nanmin(X):.6g}, {np.nanmax(X):.6g}")
-    else:
-        dprint("[project_tan] X has no finite entries")
-
-    if np.isfinite(V).any():
-        dprint(f"[project_tan] V min/max = {np.nanmin(V):.6g}, {np.nanmax(V):.6g}")
-    else:
-        dprint("[project_tan] V has no finite entries")
-
-    bad_X_rows = (~np.isfinite(X).all(axis=1)).sum()
-    bad_V_rows = (~np.isfinite(V).all(axis=1)).sum()
-    dprint(f"[project_tan] bad X rows = {bad_X_rows}")
-    dprint(f"[project_tan] bad V rows = {bad_V_rows}")
-
-    if debug:
-        try:
-            n_unique = np.unique(X, axis=0).shape[0]
-            dprint(f"[project_tan] duplicate X rows = {N - n_unique}")
-        except Exception as e:
-            dprint(f"[project_tan] could not compute duplicate row count: {e}")
-
-    if N <= min_neighbors:
-        dprint("[project_tan] N <= min_neighbors, returning tangent unchanged")
-        dprint("=" * 80)
-        return tangent
-
-    if not np.isfinite(X).all():
-        raise ValueError("X contains non-finite entries before building cKDTree.")
-    if not np.isfinite(V).all():
-        raise ValueError("V contains non-finite entries before projection.")
-
-    tree = cKDTree(X)
-
-    # ---------------------------------------------------------
-    # Precompute kNN once
-    # ---------------------------------------------------------
-    kq = min(max(k_bandwidth, min_neighbors) + 1, N)
-    dprint(f"[project_tan] querying kNN with k={kq}")
-    knn_dists, knn_idx = tree.query(X, k=kq)
-
-    dprint(f"[project_tan] knn_dists finite? {np.isfinite(knn_dists).all()}")
-    if np.isfinite(knn_dists).any():
-        dprint(
-            f"[project_tan] knn_dists min/max = "
-            f"{np.nanmin(knn_dists):.6g}, {np.nanmax(knn_dists):.6g}"
-        )
-
-    # ---------------------------------------------------------
-    # Bandwidth selection
-    # ---------------------------------------------------------
-    k0 = min(k_bandwidth, N - 1)
-    kdist = knn_dists[:, k0]
-    finite_kdist = kdist[np.isfinite(kdist)]
-
-    dprint(f"[project_tan] k0={k0}")
-    dprint(f"[project_tan] finite k0-dist count = {finite_kdist.size} / {len(kdist)}")
-    if finite_kdist.size > 0:
-        dprint(
-            f"[project_tan] k0-dist min/median/max = "
-            f"{np.min(finite_kdist):.6g}, {np.median(finite_kdist):.6g}, {np.max(finite_kdist):.6g}"
-        )
-
-    if h is None:
-        if finite_kdist.size == 0:
-            raise ValueError("Cannot choose h: no finite kNN distances.")
-        h = float(np.mean(finite_kdist))
-
-    if h_r is None:
-        if finite_kdist.size == 0:
-            raise ValueError("Cannot choose h_r: no finite kNN distances.")
-        h_r = float(np.mean(finite_kdist))
-
-    dprint(f"[project_tan] chosen h   = {h}")
-    dprint(f"[project_tan] chosen h_r = {h_r}")
-
-    if not np.isfinite(h) or h <= 0:
-        raise ValueError(f"Invalid bandwidth h={h}")
-    if not np.isfinite(h_r) or h_r <= 0:
-        raise ValueError(f"Invalid bandwidth h_r={h_r}")
-
-    # ---------------------------------------------------------
-    # Neighborhood diagnostics AFTER valid h, h_r are known
-    # ---------------------------------------------------------
-    dprint("[project_tan] querying radius neighborhoods")
-    neigh = tree.query_ball_point(X, r=h)
-    lens_raw = np.array([len(js) for js in neigh], dtype=int)
-    lens = np.array([max(len(js) - 1, 0) for js in neigh], dtype=int)
-
-    mean_deg = float(lens.mean())
-    dprint(
-        f"[project_tan] graph raw neighbor counts:"
-        f" min={lens_raw.min()}, mean={lens_raw.mean():.3f}, median={np.median(lens_raw):.3f}, max={lens_raw.max()}"
-    )
-    dprint(
-        f"[project_tan] graph excl-self neighbor counts:"
-        f" min={lens.min()}, mean={mean_deg:.3f}, median={np.median(lens):.3f}, max={lens.max()}"
-    )
-    dprint(f"[project_tan] total graph neighbor refs (excl self) = {lens.sum()}")
-
-    if max_mean_degree is not None and mean_deg > max_mean_degree:
-        raise RuntimeError(
-            f"Radius graph too dense: mean degree = {mean_deg:.3f}, "
-            f"threshold = {max_mean_degree}, h = {h}."
-        )
-
-    neigh_r = tree.query_ball_point(X, r=h_r)
-    lens_r_raw = np.array([len(js) for js in neigh_r], dtype=int)
-    lens_r = np.array([max(len(js) - 1, 0) for js in neigh_r], dtype=int)
-
-    mean_deg_r = float(lens_r.mean())
-    dprint(
-        f"[project_tan] reg raw neighbor counts:"
-        f" min={lens_r_raw.min()}, mean={lens_r_raw.mean():.3f}, median={np.median(lens_r_raw):.3f}, max={lens_r_raw.max()}"
-    )
-    dprint(
-        f"[project_tan] reg excl-self neighbor counts:"
-        f" min={lens_r.min()}, mean={mean_deg_r:.3f}, median={np.median(lens_r):.3f}, max={lens_r.max()}"
-    )
-    dprint(f"[project_tan] total reg neighbor refs (excl self) = {lens_r.sum()}")
-
-    if max_mean_degree is not None and mean_deg_r > max_mean_degree:
-        raise RuntimeError(
-            f"Regression radius graph too dense: mean degree = {mean_deg_r:.3f}, "
-            f"threshold = {max_mean_degree}, h_r = {h_r}."
-        )
-
-    # ---------------------------------------------------------
-    # Step 1: Build edge list exactly
-    # ---------------------------------------------------------
-    dprint("[project_tan] building edge list")
-    edge_i = []
-    edge_j = []
-
-    for i, js in enumerate(neigh):
-        for j in js:
-            if j != i:
-                a, b = (i, j) if i < j else (j, i)
-                edge_i.append(a)
-                edge_j.append(b)
-
-    dprint(f"[project_tan] candidate radius edges (with duplicates) = {len(edge_i)}")
-
-    # ensure >= min_neighbors via kNN fallback
-    kneed = min(min_neighbors + 1, N)
-    fallback_nodes = 0
-    fallback_edges_added = 0
-
-    for i in range(N):
-        js = [int(j) for j in np.atleast_1d(knn_idx[i, :kneed]) if int(j) != i]
-        if max(len(neigh[i]) - 1, 0) < min_neighbors:
-            fallback_nodes += 1
-            for j in js:
-                a, b = (i, j) if i < j else (j, i)
-                edge_i.append(a)
-                edge_j.append(b)
-                fallback_edges_added += 1
-
-    dprint(f"[project_tan] fallback nodes = {fallback_nodes}")
-    dprint(f"[project_tan] fallback edges added (pre-dedup) = {fallback_edges_added}")
-
-    if len(edge_i) == 0:
-        dprint("[project_tan] no edges found, returning tangent unchanged")
-        dprint("=" * 80)
-        return tangent
-
-    dprint("[project_tan] deduplicating edges")
-    edges = np.unique(np.column_stack([edge_i, edge_j]), axis=0)
-    src = edges[:, 0]
-    dst = edges[:, 1]
-    M = len(src)
-
-    dprint(f"[project_tan] unique undirected edges M = {M}")
-
-    if M == 0:
-        dprint("[project_tan] no unique edges after dedup, returning tangent unchanged")
-        dprint("=" * 80)
-        return tangent
-
-    # ---------------------------------------------------------
-    # Step 2: Edge weights and actions
-    # ---------------------------------------------------------
-    dprint("[project_tan] computing edge geometry")
-    DX = X[dst] - X[src]
-    dprint(f"[project_tan] DX shape = {DX.shape}, DX finite? {np.isfinite(DX).all()}")
-
-    t_edge = np.einsum("ij,ij->i", DX, DX) / (h * h)
-    dprint(f"[project_tan] t_edge finite? {np.isfinite(t_edge).all()}")
-    if np.isfinite(t_edge).any():
-        dprint(f"[project_tan] t_edge min/max = {np.nanmin(t_edge):.6g}, {np.nanmax(t_edge):.6g}")
-
-    K_edge = kernel(t_edge)
-    dprint(f"[project_tan] K_edge finite? {np.isfinite(K_edge).all()}")
-    if np.isfinite(K_edge).any():
-        dprint(f"[project_tan] K_edge min/max = {np.nanmin(K_edge):.6g}, {np.nanmax(K_edge):.6g}")
-
-    weights = K_edge / (h ** d)
-    weights[weights <= 0.0] = 1e-12 / (h ** d)
-
-    dprint(f"[project_tan] weights finite? {np.isfinite(weights).all()}")
-    if np.isfinite(weights).any():
-        dprint(f"[project_tan] weights min/max = {np.nanmin(weights):.6g}, {np.nanmax(weights):.6g}")
-
-    a_edge = 0.5 * np.einsum("ij,ij->i", V[src] + V[dst], DX)
-    dprint(f"[project_tan] a_edge finite? {np.isfinite(a_edge).all()}")
-    if np.isfinite(a_edge).any():
-        dprint(f"[project_tan] a_edge min/max = {np.nanmin(a_edge):.6g}, {np.nanmax(a_edge):.6g}")
-
-    wa = weights * a_edge
-    dprint(f"[project_tan] wa finite? {np.isfinite(wa).all()}")
-
-    # ---------------------------------------------------------
-    # Step 3: Direct Laplacian assembly
-    # ---------------------------------------------------------
-    dprint("[project_tan] assembling Laplacian")
-    diag = np.zeros(N, dtype=float)
-    np.add.at(diag, src, weights)
-    np.add.at(diag, dst, weights)
-
-    g = np.zeros(N, dtype=float)
-    np.add.at(g, src, -wa)
-    np.add.at(g, dst, +wa)
-
-    dprint(f"[project_tan] diag finite? {np.isfinite(diag).all()}")
-    dprint(f"[project_tan] g finite? {np.isfinite(g).all()}")
-
-    row = np.concatenate([src, dst, np.arange(N)])
-    col = np.concatenate([dst, src, np.arange(N)])
-    data = np.concatenate([-weights, -weights, diag])
-
-    L = sp.coo_matrix((data, (row, col)), shape=(N, N)).tocsr()
-    dprint(f"[project_tan] L shape = {L.shape}, nnz = {L.nnz}")
-    dprint(f"[project_tan] L.data MB   = {L.data.nbytes / 1024**2:.3f}")
-    dprint(f"[project_tan] L.indices MB= {L.indices.nbytes / 1024**2:.3f}")
-    dprint(f"[project_tan] L.indptr MB = {L.indptr.nbytes / 1024**2:.3f}")
-
-    dprint("[project_tan] solving potential")
-    U = _solve_potential_with_gauge(L, g, ridge=0.0)
-    dprint(f"[project_tan] U finite? {np.isfinite(U).all()}")
-    if np.isfinite(U).any():
-        dprint(f"[project_tan] U min/max = {np.nanmin(U):.6g}, {np.nanmax(U):.6g}")
-
-    # ---------------------------------------------------------
-    # Step 4: Local linear gradient extraction
-    # ---------------------------------------------------------
-    dprint("[project_tan] local linear gradient extraction")
-    G = np.zeros((N, d), dtype=float)
-
-    n_empty = 0
-    n_fallback = 0
-    n_lstsq = 0
-    max_local_n = 0
-
-    cond_sample_idx = set()
-    if debug and debug_cond_samples and N > 0:
-        cond_sample_idx.update(range(min(5, N)))
-        cond_sample_idx.update({N // 4, N // 2, (3 * N) // 4, N - 1})
-
-    for i in range(N):
-        js = [int(j) for j in neigh_r[i] if j != i]
-
-        if len(js) < min_neighbors:
-            extra = [
-                int(j) for j in np.atleast_1d(knn_idx[i, :min(min_neighbors + 1, N)])
-                if int(j) != i
-            ]
-            js = list(set(js).union(extra))
-            n_fallback += 1
-
-        if not js:
-            n_empty += 1
-            continue
-
-        js = np.asarray(js, dtype=int)
-        max_local_n = max(max_local_n, len(js))
-
-        dx = X[js] - X[i]
-        t = np.einsum("ij,ij->i", dx, dx) / (h_r * h_r)
-        w = kernel(t).astype(float)
-
-        mask = w > 0
-        if np.sum(mask) >= min_neighbors:
-            js = js[mask]
-            dx = dx[mask]
-            w = w[mask]
-        else:
-            w = np.maximum(w, 1e-12)
-
-        y = U[js]
-
-        if debug:
-            if not np.isfinite(dx).all():
-                dprint(f"[project_tan] WARNING: non-finite dx at i={i}")
-            if not np.isfinite(w).all():
-                dprint(f"[project_tan] WARNING: non-finite w at i={i}")
-            if not np.isfinite(y).all():
-                dprint(f"[project_tan] WARNING: non-finite y at i={i}")
-
-        s0 = np.sum(w)
-        s1 = dx.T @ w
-        S2 = dx.T @ (dx * w[:, None])
-
-        t0 = np.dot(w, y)
-        t1 = dx.T @ (w * y)
-
-        Amat = np.empty((d + 1, d + 1), dtype=float)
-        Amat[0, 0] = s0
-        Amat[0, 1:] = s1
-        Amat[1:, 0] = s1
-        Amat[1:, 1:] = S2
-        Amat += alpha_reg * np.eye(d + 1)
-
-        rhs = np.empty(d + 1, dtype=float)
-        rhs[0] = t0
-        rhs[1:] = t1
-
-        if debug and debug_cond_samples and i in cond_sample_idx:
-            try:
-                condA = np.linalg.cond(Amat)
-                dprint(
-                    f"[project_tan] i={i}, local_n={len(js)}, "
-                    f"cond(Amat)={condA:.3e}, s0={s0:.3e}"
-                )
-            except Exception as e:
-                dprint(f"[project_tan] i={i}, cond failed: {e}")
-
-        try:
-            beta = np.linalg.solve(Amat, rhs)
-        except np.linalg.LinAlgError:
-            beta = np.linalg.lstsq(Amat, rhs, rcond=None)[0]
-            n_lstsq += 1
-
-        if debug and not np.isfinite(beta).all():
-            dprint(f"[project_tan] WARNING: non-finite beta at i={i}")
-
-        G[i] = beta[1:]
-
-    dprint("[project_tan] local regression summary:")
-    dprint(f"    empty neighborhoods = {n_empty}")
-    dprint(f"    fallback-used nodes = {n_fallback}")
-    dprint(f"    lstsq fallbacks     = {n_lstsq}")
-    dprint(f"    max local n         = {max_local_n}")
-    dprint(f"[project_tan] G finite? {np.isfinite(G).all()}")
-    if np.isfinite(G).any():
-        dprint(f"[project_tan] G min/max = {np.nanmin(G):.6g}, {np.nanmax(G):.6g}")
-
-    dprint("[project_tan] done")
-    dprint("=" * 80)
-
-    return W2EuclideanTangent(src_measure=tangent.src_measure, vels=G)
+# Retain the public notebook name for the sole empirical tangent projector.
+project_tan = project_tan_rkhs
 
 
 def deterministic_step_to_coupling(current: EmpiricalMeasure, incremental_tangent: W2EuclideanTangent):
@@ -1357,7 +774,7 @@ class BrenierGaussian(Tangent):
 
         return interpolated_means, interpolated_covariances
     
-    def parallel_transport(self, geodesic_brenier, num_points):
+    def parallel_transport(self, geodesic_brenier, num_points, *, method="euler"):
         """Parallel transport the tangent vector along a geodesic.
 
         Parameters
@@ -1365,7 +782,9 @@ class BrenierGaussian(Tangent):
         geodesic_brenier : BrenierGaussian
             The geodesic defining the transport path.
         num_points : int
-            Number of steps for the Euler discretization.
+            Number of steps or output times, excluding time zero.
+        method : {"euler", "dop853"}
+            Keep the notebook Euler scheme or use the adaptive inference solver.
 
         Returns
         -------
@@ -1374,8 +793,16 @@ class BrenierGaussian(Tangent):
         transported_as : list[np.ndarray]
             Transported vector components over time.
         """
+        if method == "dop853":
+            times = np.linspace(0, 1, num_points + 1)[1:]
+            path = gaussian.parallel_transport(
+                self.A, geodesic_brenier.sigma0, geodesic_brenier.brenier, t_eval=times
+            )
+            return list(path), [self.a] * num_points
+        if method != "euler":
+            raise ValueError("Expected method='euler' or 'dop853'")
         t_values = np.linspace(0, 1, num_points)
-        a_0 = self.a # 
+        a_0 = self.a
         A_0 = self.A # Brenier matrix at t=1
         B = geodesic_brenier.brenier # Brenier matrix at t=1
         sigma_0 = geodesic_brenier.sigma0

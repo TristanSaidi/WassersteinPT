@@ -1,6 +1,6 @@
 # Wasserstein parallel transport
 
-The [WPT package](src/wpt/transport.py) exposes `empirical_wpt` and `project`. The [asymptotics study](scripts/asymptotics/README.md) includes the log-log scripts, saved trials and [four-page report](scripts/asymptotics/doubling/wasserstein_2048_to_65536.pdf). The existing notebooks use the original modules in `src/`, including `src.pt`.
+The [WPT package](src/wpt/transport.py) exposes `empirical_wpt` and `project`. The [asymptotics study](scripts/asymptotics/README.md) includes the log-log scripts, saved trials and [four-page report](scripts/asymptotics/doubling/wasserstein_2048_to_65536.pdf). The [Gaussian inference study](scripts/inference/README.md) includes bootstrap confidence intervals, a reproducible simulation driver and [coverage results](scripts/inference/results/bw_coverage.pdf).
 
 ## Quick start
 
@@ -43,3 +43,25 @@ python scripts/asymptotics/doubling/report.py
 ```
 
 The report and summary CSVs go to `scripts/asymptotics/output/`. This command uses the archived trials and requires no native build. See the [study guide](scripts/asymptotics/README.md) to replay trials or fit new ones.
+
+## Gaussian inference
+
+The Gaussian estimator uses NumPy and SciPy. It works in the study environment without building the native libraries.
+
+```python
+from src.wpt import bootstrap_ci, estimate, param_names
+
+# x0 and x1 are control samples before and after, x2 is the baseline treated sample.
+fit = estimate(x0, x1, x2)
+predicted_points = fit.map(x2)
+theta, lower, upper, se = bootstrap_ci(x0, x1, x2, n_boot=1000, rng=42)
+names = param_names(x0.shape[1])
+```
+
+Run `python -m scripts.inference.report` to rebuild the archived coverage figure. See the [inference guide](scripts/inference/README.md) for a small simulation and the full study settings.
+
+## Notebook API
+
+Empirical transport in `src.pt` uses a Gaussian RKHS gradient with random Fourier features when `project=True`. The function `project_tan` now calls the same projector as `project_tan_rkhs`. The graph Laplacian projection and its tuning options have been removed. Set `project=False` to transport without projection. Use `project_args={"seed": 42, "n_rff": 1000}` to fix the random features.
+
+The Gaussian notebooks can continue to use `src.geom.log_map_gaussian` and `src.pt.BrenierGaussian`. The default integrator for that class is Euler. Pass `method="dop853"` to its `parallel_transport` method to use the adaptive inference solver.

@@ -3,3 +3,4 @@ __pycache__/
 /.venv-asymptotics/
 /src/wpt/*.so
 /scripts/asymptotics/output/
+/scripts/inference/output/
