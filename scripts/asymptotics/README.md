@@ -16,6 +16,10 @@ python scripts/asymptotics/convergence_report.py
 
 The reports go into `scripts/asymptotics/output/`. The first command also writes `trials.csv`, `medians.csv` and `slopes.csv`. Use `--output-dir` with `doubling/report.py` to select another directory. The plots use saved measurements, so no solver build or new fitting is required.
 
+## Manuscript figures
+
+Run `python scripts/asymptotics/doubling/report.py --manuscript` to write `loglog_rkhs.pdf` and `loglog_wpt.pdf` in `scripts/asymptotics/output/`. Each figure puts the Euclidean and flat-torus experiments in two aligned rows. Columns show dimensions 2, 4, 8, 12 and 16 with shared log scales. The data and reference curves come from the same sweep as the four-page report.
+
 ## Replay a small experiment
 
 ```sh

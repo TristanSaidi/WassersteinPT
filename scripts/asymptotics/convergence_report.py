@@ -78,43 +78,44 @@ def read_panels():
     return panels
 
 
-def plot_grid(kind, panels, outfile, ylim, *, sizes=SIZES):
+ERROR_NORMS = {
+    "rkhs": r"$\Vert\widehat\Pi v-\Pi v\Vert_{L^2(\mu_0)}$",
+    "torus_rkhs": r"$\Vert\widehat\Pi v-\Pi v\Vert_{L^2(\nu)}$",
+    "euclidean": r"$\Vert\widehat v_N-v_1\Vert_{L^2(\mu_1)}$",
+    "torus": r"$\Vert\widehat v_N-v_1\Vert_{L^2(\nu)}$",
+}
+
+
+def _draw_panel(ax, p, ylim, sizes, *, compact=False):
+    dark, red, gray = sweep_plot.DARK_GREEN, sweep_plot.RED, sweep_plot.GRAY
+    ax.set(xscale="log", yscale="log", xlim=(48,5500) if sizes == SIZES else (sizes[0]/1.28,sizes[-1]*1.28), ylim=ylim)
+    n = p.n
+    sweep_plot.draw_medians(ax, n, p.median, p.lower, p.upper)
+    ax.plot(n, np.exp(p.intercept) * n**p.slope, ":", lw=1.45, color=dark)
+    ax.plot(n, p.median[0] * (n / n[0])**p.reference, ls=(0, (4, 2.5)), lw=1.1, color=red)
+    if p.population is not None:
+        ax.plot(n, p.population, "-.", lw=1, color=gray)
+    major_y = [m*10.**k for k in range(-5, 3) for m in (1, 2, 5)
+               if ylim[0] <= m*10.**k <= ylim[1]]
+    ax.set_yticks(major_y, labels=[f"${v:g}$" for v in major_y])
+    ax.yaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10)))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    if sizes == SIZES:
+        major_x = sizes[::2]
+        ax.set_xticks(major_x, labels=[f"${v}$" for v in major_x])
+        ax.xaxis.set_minor_locator(FixedLocator(sizes[1::2]))
+    else:
+        # Keep all six grid lines, but space out labels in the five-column layout.
+        labels = [fr"$2^{{{int(np.log2(v))}}}$" for v in sizes]
+        if compact:
+            labels = [label if i in (0, 2, len(sizes) - 1) else "" for i, label in enumerate(labels)]
+        ax.set_xticks(sizes, labels=labels)
+        ax.xaxis.set_minor_locator(FixedLocator([]))
+    ax.xaxis.set_minor_formatter(NullFormatter())
+
+
+def _legend_handles(transport):
     green, dark, red, gray = sweep_plot.GREEN, sweep_plot.DARK_GREEN, sweep_plot.RED, sweep_plot.GRAY
-    transport = kind in ("euclidean", "torus")
-    fig, axes = plt.subplots(2, 3, sharex=True, sharey=True, figsize=(7.12, 4.86))
-    fig.subplots_adjust(left=.095, right=.988, top=.94, bottom=.132, hspace=.44, wspace=.18)
-    for i, (d, p) in enumerate(panels.items()):
-        ax = axes.flat[i]
-        ax.set(xscale="log", yscale="log", xlim=(48,5500) if sizes == SIZES else (sizes[0]/1.28,sizes[-1]*1.28), ylim=ylim)
-        n = p.n
-        sweep_plot.draw_medians(ax, n, p.median, p.lower, p.upper)
-        ax.plot(n, np.exp(p.intercept) * n**p.slope, ":", lw=1.45, color=dark)
-        ax.plot(n, p.median[0] * (n / n[0])**p.reference, ls=(0, (4, 2.5)), lw=1.1, color=red)
-        if transport:
-            ax.plot(n, p.population, "-.", lw=1, color=gray)
-        ax.set_title(fr"$d={d}$", pad=4)
-        major_y = [m*10.**k for k in range(-5, 3) for m in (1, 2, 5)
-                   if ylim[0] <= m*10.**k <= ylim[1]]
-        ax.set_yticks(major_y, labels=[f"${v:g}$" for v in major_y])
-        ax.yaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10)))
-        ax.yaxis.set_minor_formatter(NullFormatter())
-        if sizes == SIZES:
-            major_x = sizes[::2]
-            ax.set_xticks(major_x, labels=[f"${v}$" for v in major_x])
-            ax.xaxis.set_minor_locator(FixedLocator(sizes[1::2]))
-        else:
-            ax.set_xticks(sizes, labels=[r"$2^{" + str(int(np.log2(v))) + "}$" for v in sizes])
-            ax.xaxis.set_minor_locator(FixedLocator([]))
-        ax.xaxis.set_minor_formatter(NullFormatter())
-        ax.tick_params(axis="x", labelbottom=i >= 2 or sizes != SIZES)
-    y_label = {
-        "rkhs": r"Projection error $\Vert\widehat\Pi v-\Pi v\Vert_{L^2(\mu_0)}$",
-        "torus_rkhs": r"Projection error $\Vert\widehat\Pi v-\Pi v\Vert_{L^2(\nu)}$",
-        "euclidean": r"Transport error $\Vert\widehat v_N-v_1\Vert_{L^2(\mu_1)}$",
-        "torus": r"Transport error $\Vert\widehat v_N-v_1\Vert_{L^2(\nu)}$",
-    }[kind]
-    fig.text(.012, .535, y_label, rotation=90, ha="left", va="center", fontsize=10)
-    fig.text(.537, .018, r"Number of source observations $n$", ha="center", fontsize=10)
     handles = [
         Line2D([], [], color=green, marker="o", ms=3.6, mfc="white", lw=1, label="Median error"),
         Patch(facecolor=green, alpha=.2, label=r"Pointwise 95\% interval"),
@@ -124,9 +125,51 @@ def plot_grid(kind, panels, outfile, ylim, *, sizes=SIZES):
     ]
     if transport:
         handles.append(Line2D([], [], color=gray, ls="-.", lw=1, label="Population discretization"))
+    return handles
+
+
+def plot_grid(kind, panels, outfile, ylim, *, sizes=SIZES):
+    transport = kind in ("euclidean", "torus")
+    fig, axes = plt.subplots(2, 3, sharex=True, sharey=True, figsize=(7.12, 4.86))
+    fig.subplots_adjust(left=.095, right=.988, top=.94, bottom=.132, hspace=.44, wspace=.18)
+    for i, (d, p) in enumerate(panels.items()):
+        ax = axes.flat[i]
+        _draw_panel(ax, p, ylim, sizes)
+        ax.set_title(fr"$d={d}$", pad=4)
+        ax.tick_params(axis="x", labelbottom=i >= 2 or sizes != SIZES)
+    y_label = ("Transport error " if transport else "Projection error ") + ERROR_NORMS[kind]
+    fig.text(.012, .535, y_label, rotation=90, ha="left", va="center", fontsize=10)
+    fig.text(.537, .018, r"Number of source observations $n$", ha="center", fontsize=10)
+    handles = _legend_handles(transport)
     axes.flat[5].set_axis_off()
     axes.flat[5].legend(handles=handles, loc="center left", frameon=False, fontsize=8.5,
                         borderpad=0, handlelength=2.15, labelspacing=.78)
+    fig.savefig(outfile, backend="pgf")
+    plt.close(fig)
+
+
+def plot_domains(panels, pages, outfile, ylim, *, sizes):
+    """Use a common log scale and one column per dimension for both domains."""
+    transport = panels[pages[0]][DIMS[0]].population is not None
+    domains = (r"$\mathbb{R}^d$", r"$\mathbb{T}^d$")
+    fig, axes = plt.subplots(2, len(DIMS), sharex=True, sharey=True, figsize=(7.15, 3.76))
+    fig.subplots_adjust(left=.137, right=.986, top=.917, bottom=.212, hspace=.10, wspace=.13)
+    for row, (page, domain) in enumerate(zip(pages, domains)):
+        for col, d in enumerate(DIMS):
+            ax = axes[row, col]
+            _draw_panel(ax, panels[page][d], ylim, sizes, compact=True)
+            if row == 0:
+                ax.set_title(fr"$d={d}$", pad=4)
+            ax.tick_params(which="major", length=2.3, pad=2, labelbottom=row == 1)
+            ax.tick_params(which="minor", length=1.3)
+        y = axes[row, 0].get_position().y0 + axes[row, 0].get_position().height / 2
+        fig.text(.024, y, domain, ha="center", va="center", fontsize=14)
+        fig.text(.060, y, ERROR_NORMS[page], rotation=90, ha="center", va="center", fontsize=10)
+    fig.text(.56, .105, r"Number of source observations $n$", ha="center", fontsize=10)
+    handles = _legend_handles(transport)
+    fig.legend(handles=handles, frameon=False, ncol=len(handles), loc="lower center",
+               bbox_to_anchor=(.5, .008), handlelength=1.65, columnspacing=.85,
+               handletextpad=.42, borderaxespad=0, fontsize=9)
     fig.savefig(outfile, backend="pgf")
     plt.close(fig)
 

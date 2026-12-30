@@ -122,6 +122,16 @@ def limits(panels,names):
     return np.min(series)/1.14,np.max(series)*1.14
 
 
+def build_manuscript(panels, output_dir):
+    """Write one two-domain figure per estimator for the Simulation Study."""
+    style = {**STYLE, 'pgf.preamble': r'\usepackage{amssymb}\pagestyle{empty}',
+             'xtick.labelsize': 9.5, 'ytick.labelsize': 9.5, 'axes.titlesize': 11.5}
+    with mpl.rc_context(style):
+        for kind, pages in (('rkhs', ('rkhs', 'torus_rkhs')), ('wpt', ('euclidean', 'torus'))):
+            report.plot_domains(panels, pages, output_dir / f'loglog_{kind}.pdf',
+                                limits(panels, pages), sizes=SIZES)
+
+
 def build(panels,stats,output=OUTPUT,projection_only=False):
     proj_range = limits(panels,['rkhs','torus_rkhs'])
     wpt_range = limits(panels,['euclidean','torus'])
@@ -167,8 +177,11 @@ def build(panels,stats,output=OUTPUT,projection_only=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--projection-only', action='store_true',
-                        help='Render the two RKHS pages from the saved sweep.')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--manuscript', action='store_true',
+                      help='Render two compact 2-by-5 figures for the manuscript.')
+    mode.add_argument('--projection-only', action='store_true',
+                      help='Render the two RKHS pages from the saved sweep.')
     parser.add_argument('--fits', type=Path, default=HERE/'fits.csv',
                         help='Checkpoint to combine with the archived trials.')
     parser.add_argument('--output-dir', type=Path, default=HERE.parent/'output')
@@ -176,6 +189,9 @@ if __name__ == '__main__':
     args.output_dir.mkdir(parents=True, exist_ok=True)
     trials = collect(args.fits)
     panels, stats, points = summarize(trials)
+    if args.manuscript:
+        build_manuscript(panels, args.output_dir)
+        raise SystemExit(0)
     filename = 'rkhs_tangent_projection_2048_to_65536.pdf' if args.projection_only else OUTPUT.name
     build(panels, stats, args.output_dir / filename, args.projection_only)
     if not args.projection_only:
